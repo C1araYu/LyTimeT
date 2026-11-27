@@ -1,6 +1,24 @@
 import os
 import sys
 import yaml
+
+
+def _dispatch_video_model():
+    """Route existing video-model commands before importing the CNN trainer."""
+    if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
+        return False
+    with open(sys.argv[1], "r") as handle:
+        config = yaml.safe_load(handle)
+    if isinstance(config, dict) and config.get("model_name") in {"vit-tide", "vit-tide-2"}:
+        from lytime_paper.runner import main as run_video_model
+        run_video_model(sys.argv[1:])
+        return True
+    return False
+
+
+if __name__ == "__main__" and _dispatch_video_model():
+    sys.exit(0)
+
 import glob
 import torch
 import pprint
@@ -62,6 +80,8 @@ class LossCurvePlotter(Callback):
         print("Saved loss curve to:", plot_path)
 
 def main():
+    if _dispatch_video_model():
+        return
     config_filepath = str(sys.argv[1])
     high_dim_ckpt_dir = str(sys.argv[2])
     cfg = load_config(filepath=config_filepath)

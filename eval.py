@@ -1,3 +1,10 @@
+import sys
+from lytime_paper.entrypoints import dispatch_evaluation
+
+
+if __name__ == '__main__' and dispatch_evaluation(sys.argv[1:]):
+    raise SystemExit(0)
+
 from pysr import PySRRegressor
 
 import os
@@ -35,6 +42,8 @@ def seed(cfg):
         torch.cuda.manual_seed(cfg.seed)
 
 def main():
+    if dispatch_evaluation(sys.argv[1:]):
+        return
     config_filepath = str(sys.argv[1])
     cfg = load_config(filepath=config_filepath)
     pprint.pprint(cfg)

@@ -1,26 +1,26 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s nullglob
 
-# dataset=$1
-# gpu=$2
-
-# echo "===== Training ViT-TIDE model on: $dataset (gpu id: $gpu) ====="
-
-# screen -S train-"$dataset"-vit -dm bash -c "CUDA_VISIBLE_DEVICES=$gpu python ../main.py ../configs/$dataset/vit/config1.yaml NA > ../logs/${dataset}_vit_train1_${int(time.time())}.log 2>&1;\
-#                                             CUDA_VISIBLE_DEVICES=$gpu python ../main.py ../configs/$dataset/vit/config2.yaml NA > ../logs/${dataset}_vit_train2_${int(time.time())}.log 2>&1;\
-#                                             CUDA_VISIBLE_DEVICES=$gpu python ../main.py ../configs/$dataset/vit/config3.yaml NA > ../logs/${dataset}_vit_train3_${int(time.time())}.log 2>&1; 
-#                                              exec sh;"
-
-#                                              #!/bin/bash
-
+if [[ $# -lt 2 ]]; then
+    echo "Usage: $0 DATASET GPU_ID" >&2
+    exit 2
+fi
 dataset=$1
 gpu=$2
-
-echo "===== Training ViT-TIDE model on: $dataset (gpu id: $gpu) ====="
-
-LOG_TIME=$(date +%s)
-
-screen -S train-"$dataset"-vit -dm bash -c "CUDA_VISIBLE_DEVICES=$gpu python ../main.py ../configs/$dataset/vit/config1.yaml NA > ../logs/${dataset}_vit_train1.log 2>&1; \
-                                           CUDA_VISIBLE_DEVICES=$gpu python ../main.py ../configs/$dataset/vit/config2.yaml NA > ../logs/${dataset}_vit_train2.log 2>&1; \
-                                           CUDA_VISIBLE_DEVICES=$gpu python ../main.py ../configs/$dataset/vit/config3.yaml NA > ../logs/${dataset}_vit_train3.log 2>&1; \
-                                           exec sh"
-
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo_dir=$(cd -- "$script_dir/.." && pwd)
+configs=("$repo_dir/configs/$dataset/vit/"config*.yaml)
+if [[ ${#configs[@]} -eq 0 ]]; then
+    echo "No vit/config*.yaml files found for $dataset" >&2
+    exit 1
+fi
+log_dir="$repo_dir/../logs"
+mkdir -p -- "$log_dir"
+run_stamp=$(date +%Y%m%d_%H%M%S)
+for config in "${configs[@]}"; do
+    name=$(basename -- "$config" .yaml)
+    log_file="$log_dir/${dataset}_vit_${name}_${run_stamp}.log"
+    echo "Training $config; log: $log_file"
+    CUDA_VISIBLE_DEVICES="$gpu" "${LYTIMET_PYTHON:-python}" "$repo_dir/main.py" "$config" NA > "$log_file" 2>&1
+done

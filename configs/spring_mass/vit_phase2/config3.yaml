@@ -1,0 +1,50 @@
+lr: 0.001
+seed: 3
+if_cuda: true
+gamma: 0.5
+log_dir: ../logs
+train_batch: 4
+val_batch: 4
+test_batch: 4
+num_workers: 4
+model_name: vit-tide-2
+data_filepath: ../data
+dataset: spring_mass
+image_size:
+- 128
+- 128
+patch_size: 16
+latent_dim: 64
+depth: 6
+heads: 8
+max_frames: 16
+context_frames: 16
+prediction_horizon: 4
+clip_stride: 20
+window_batch_size: 16
+dropout: 0.0
+lambda_pred: 1.0
+lambda_lyap: 0.1
+lr_schedule:
+- 20
+- 50
+- 100
+- 300
+- 600
+weight_decay: 0.0
+gradient_clip: 1.0
+epochs: 1000
+selected_dim: 2
+target_file: states.npy
+target_fields:
+- 0
+- 1
+export_after_train: true
+augmentation:
+  brightness: 0.2
+  texture: 0.05
+  occlusion_probability: 0.25
+  occlusion_fraction: 0.15
+  background_probability: 0.0
+phase1_checkpoint: ../logs/spring_mass_vit-tide_3/checkpoints/best.pt
+probe_artifact: ../logs/spring_mass_vit-tide_3/probe.json

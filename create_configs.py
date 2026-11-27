@@ -4,6 +4,7 @@
 """
 
 import os
+from pathlib import Path
 import yaml
 
 def create_config(dataset_name, seed=1, epochs=800):
@@ -19,14 +20,20 @@ def create_config(dataset_name, seed=1, epochs=800):
         'test_batch': 4,
         'num_workers': 8,
         'model_name': 'vit-tide',
-        'data_filepath': '../data/physics_prediction_v2/data',
+        'data_filepath': '../data',
         'dataset': dataset_name,
-        'num_frames': 60,
+        'context_frames': 16,
+        'prediction_horizon': 4,
+        'max_frames': 16,
+        'image_size': [128, 128],
+        'patch_size': 16,
+        'latent_dim': 64,
+        'depth': 6,
+        'heads': 8,
         'lr_schedule': [20, 50, 100, 300, 600],
-        'lda1': 0.1,
-        'lda2': 1.0,
-        'lda3': 0.0,
-        'beta': 1.0,
+        'lambda_pred': 1.0,
+        'lambda_lyap': 0.0,
+        'target_file': 'states.npy',
         'num_gpus': 1,  # 使用1个GPU
         'epochs': epochs
     }
@@ -37,7 +44,7 @@ def create_configs_for_dataset(dataset_name):
     print(f"\n=== Creating configs for {dataset_name} ===")
     
     # 创建配置目录
-    config_dir = f"/home/kuaiyu/tide/configs/{dataset_name}/vit"
+    config_dir = str(Path(__file__).resolve().parent / "configs" / dataset_name / "vit")
     os.makedirs(config_dir, exist_ok=True)
     
     # 为不同的seeds创建配置文件
@@ -45,7 +52,7 @@ def create_configs_for_dataset(dataset_name):
         config = create_config(dataset_name, seed=seed)
         config_file = os.path.join(config_dir, f"config{seed}.yaml")
         
-        with open(config_file, "w") as f:
+        with open(config_file, "x") as f:
             yaml.dump(config, f, default_flow_style=False, sort_keys=False)
         
         print(f"Created: {config_file}")

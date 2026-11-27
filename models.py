@@ -98,6 +98,11 @@ class VisDynamicsModel(pl.LightningModule):
         lr_schedule: list=[],
         high_dim_ckpt_dir: str='',
     ) -> None:
+        if model_name in {"vit-tide", "vit-tide-2"}:
+            raise ValueError("Video models now use the deterministic LyTimeT runner. "
+                             "Use main.py CONFIG --mode train/test/probe/validate, "
+                             "or eval.py CONFIG --checkpoint CHECKPOINT.pt. "
+                             "The older variational VisDynamicsModel is retained for CNN models only.")
         super().__init__()
         self.save_hyperparameters()
         self.global_iter = 0

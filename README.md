@@ -1,105 +1,137 @@
 # LyTimeT: Towards Robust and Interpretable State-Variable Discovery
 
-## Overview
-This repo contains the reference implementation for **"LyTimeT: Towards Robust and Interpretable State-Variable Discovery"** by Kuai Yu, Crystal Su, Xiang Liu, Judah Goldfeder, Mingyuan Shao, and Hod Lipson ([arXiv:2510.19716](https://arxiv.org/html/2510.19716v1)). We are honored to give ICASSP 2026 Oral Presentation!
+Code for the method described by Kuai Yu, Crystal Su, Xiang Liu, Judah Goldfeder,
+Mingyuan Shao, and Hod Lipson in [arXiv:2510.19716](https://arxiv.org/abs/2510.19716).
+The current video workflow is implemented in [`lytime_paper`](lytime_paper/README.md)
+and is available through the existing `main.py`, `eval.py`, and `test.py` commands.
 
-LyTimeT is a two-phase framework for extracting robust, interpretable state variables from high-dimensional video of dynamical systems:
+The deterministic video implementation is newly written against the paper's
+mechanisms. It is not a recovered submission-time source snapshot, and no claim
+is made that its current checkpoints or settings generated the published figures.
+Older variational video checkpoints cannot be loaded into this architecture.
+The existing CNN/TIDE training and evaluation paths remain available under their
+original model names.
 
-- **Phase 1 — Distraction-robust video prediction.** A spatio-temporal, TimeSformer-based encoder–decoder (`ViTTimeSformerEncoderDecoder` in `model_utils.py`, wired up as the `vit-tide` model in `models.py`) uses factorized spatial and temporal attention to focus on dynamically relevant regions of the frame while suppressing nuisance variation (background motion, occlusions, texture/lighting changes). The encoder mean-pools its tokens into a compact latent state $z_t$, a lightweight decoder reconstructs frames, and a residual-MLP latent transition model performs multi-step (K-step) unrolling for long-horizon forecasting.
-- **Phase 2 — Variable extraction and Lyapunov stability.** The learned latent space is probed with linear regression against candidate ground-truth variables to rank and select the most physically meaningful dimensions ($\tilde z_t$). The transition dynamics of these selected dimensions are then refined (`RefineModel` / `RefineDynamicsModel`) with a Lyapunov-based stability regularizer that penalizes non-decreasing energy $V(\tilde z) = \|W\tilde z\|_2^2$ along roll-outs, encouraging contractive, error-resistant trajectories.
+## Method
 
-This design turns LyTimeT from a pure video predictor into a tool for scientific discovery: low-dimensional, interpretable state trajectories that remain stable under nuisance perturbations and chaotic dynamics, evaluated via Mutual Information (MI), Analytical Mean Squared Error (AMSE), and Intrinsic Dimension (ID) estimation. A lightweight **LyTimeT-Lite** variant (fewer heads/hidden dim, patch sparsification) trades a small amount of accuracy for ~25% lower latency and memory, making it suitable for real-time or resource-constrained deployment.
+- `vit-tide`: spatial/temporal attention operates on patch tokens before pooling
+  to deterministic frame states. A residual MLP with LayerNorm and GELU advances
+  states recursively; reconstruction and K-step image prediction train together.
+- Supervised probing: training data fit affine probes and normalization;
+  validation scores rank latent coordinates. `selected_dim` is an explicit
+  state-dimension prior. Test data never select coordinates or fit probes.
+- `vit-tide-2`: the encoder is frozen, selected coordinates are standardized with
+  training statistics, and the decoder/transition are refined with reconstruction,
+  K-step prediction, and a Lyapunov energy-increase penalty. Inactive coordinates
+  are fixed to training means at every transition.
+- Paired nuisance validation compares aligned clean/perturbed state trajectories
+  on held-out videos and exports overlays. Background replacement requires
+  explicit foreground masks. This measures nuisance sensitivity; it does not
+  prove disentanglement or establish unique physical coordinates.
 
-## Installation
+The implementation uses fixed `W=I` in standardized coordinates for the Lyapunov
+penalty. Ranking rules, context lengths, augmentation strengths, loss weights,
+and other choices omitted by the paper are documented in the
+[technical guide](lytime_paper/README.md). The penalty is not a guarantee that a
+physical system contracts globally.
 
-Create a conda virtual environment and install the dependencies. All the experiments were performed on one GeForce RTX 2080 Ti Nvidia GPU with Ubuntu 18.04 and CUDA 11.4.
+## Environment and data
 
-```
-conda env create -f environment.yml
-```
-**Note**: You will need to install Julia 1.8.1 separately to use the symbolic regression libraries.
+The deterministic runner uses PyTorch, NumPy, Pillow, PyYAML, scikit-learn, and
+Matplotlib. Its synthetic tests were run with the workspace's PyTorch 2.7
+installation. `environment.yml` retains the older CNN/symbolic-regression
+experiment environment; it is not a lockfile for this new runner. Julia/PySR
+is only needed for the separate original symbolic-regression workflows.
 
-## Data Preparation
+Store frames as `DATA_ROOT/DATASET/TRAJECTORY_ID/FRAME_ID.png`. The configuration's
+`data_filepath` points to `DATA_ROOT`. Split JSON files must contain disjoint
+`train`, `val`, and `test` trajectory lists and reside at
+`DATASET/datainfo/data_split_dict_SEED.json` (repository `datainfo/DATASET` is a
+fallback). Individual RGB frames are used; images are not paired side by side.
 
-Please refer to the [collect](collect) folder for details about the synthetic data collection process. Store each dataset as ```data/{dataset_name}```, where ```data``` is a custom dataset folder specified by the ```data_filepath``` item in the ```config.yaml``` files. Human variables, if available, should be saved as ```data/{dataset_name}/states.npy```.
+Probing needs physical variables aligned exactly to frame IDs, conventionally
+`DATASET/states.npy` with shape `[trajectory, frame, variable]`. Set `target_fields`
+explicitly when choosing numeric columns or named dictionary fields. Labels are
+optional for phase-one training and nuisance validation; supervised selection
+requires training and validation labels.
 
-## Training and Testing
+Optional `foreground_mask_dir` points to masks arranged as
+`MASK_ROOT/TRAJECTORY_ID/FRAME_ID.png`. Relative mask paths are resolved within
+the dataset directory. White pixels mark foreground to preserve, black pixels
+mark replaceable background. Masks are resized with nearest-neighbor sampling.
+They must cover every used frame; no foreground segmentation is inferred.
 
-LyTimeT trains two networks in sequence, mirroring the two phases described above:
+## Training, probing, and evaluation
 
-1. **Phase 1 — Navigate to the `scripts` directory and train the `vit-tide` (TimeSformer-based) encoder-decoder model.** Configs for this model live under `configs/{dataset_name}/vit/` with `model_name: 'vit-tide'`.
-    ```
-    ./vit_train.sh {dataset_name} {gpu #}
-    ```
-    This runs `main.py` against `configs/{dataset_name}/vit/config{1,2,3}.yaml`, producing checkpoints under `logs/{dataset_name}_vit-tide_{seed}`. There are currently no dedicated `vit_eval.sh` / `vit_gather.sh` scripts, so run evaluation/gathering directly with `eval.py`, e.g.:
-    ```
-    python ../eval.py ../configs/{dataset_name}/vit/config1.yaml ../logs/{dataset_name}_vit-tide_1/lightning_logs/checkpoints NA eval-eval
-    python ../eval.py ../configs/{dataset_name}/vit/config1.yaml ../logs/{dataset_name}_vit-tide_1/lightning_logs/checkpoints NA eval-encoder-decoder-train
-    ```
-    (repeat for `config2.yaml`/seed 2 and `config3.yaml`/seed 3). The `eval-eval` mode reports test metrics; `eval-encoder-decoder-train` mode saves the latent vectors, means (`mu`), and log-variances (`logvar`) for the train/val/test splits — this is the state representation $z_t$ that Phase 2 will probe and refine. Alternatively, adapt `encoder_decoder_64_eval.sh` / `encoder_decoder_64_gather.sh` by pointing their paths at `configs/{dataset_name}/vit` and `logs/{dataset_name}_vit-tide_*` instead of `model64`/`encoder-decoder-64`.
+Run these commands from the repository root. Spring-mass examples exist for
+seeds 1, 3, and 4; replace the filename to select another seed.
 
-    (To use the plain CNN-based encoder-decoder baseline instead of the TimeSformer variant, use `configs/{dataset_name}/model64/` (`model_name: 'encoder-decoder-64'`) with the existing scripts:
-    ```
-    ./encoder_decoder_64_train.sh {dataset_name} {gpu #}
-    ./encoder_decoder_64_eval.sh {dataset_name} {gpu #}
-    ./encoder_decoder_64_gather.sh {dataset_name} {gpu #}
-    ```
-    )
-
-2. **Estimate the intrinsic dimension** from the saved Phase 1 latent vectors via the 2-NN estimator. This determines how many dimensions are linearly probed/ranked as candidate state variables and sets the latent dimension of the Phase 2 refinement network.
-    ```
-    ./estimate_dimension.sh {dataset_name}
-    ```
-
-3. **Phase 2 — Train the `refine-64` model** on the saved Phase 1 latents. This linearly probes and ranks latent dimensions against available ground-truth variables, refines the selected transition dynamics, and applies the Lyapunov stability regularizer to enforce contractive roll-outs. Save the resulting state variables from training, validation, and testing for downstream symbolic regression.
-    ```
-    ./refine_64_train.sh {dataset_name} {gpu #}
-    ./refine_64_eval.sh {dataset_name} {gpu #}
-    ./refine_64_gather.sh {dataset_name} {gpu #}
-    ```
-
-4. **Compute evaluation metrics** (MI, AMSE, and intrinsic dimension error against ground truth where available).
-    ```
-    ./evaluate_metrics.sh {dataset_name}
-    ```
-
-All models are saved in a separate `logs` directory using the naming convention `{dataset_name}_{model_name}_{seed}`.
-
-### Key loss terms
-- **Reconstruction / prediction loss** (`encoder_decoder64_loss` in `models.py`): per-frame reconstruction plus multi-step-ahead prediction error, combined with a smoothness regularizer and a KL term over the latent distribution.
-- **Refinement loss** (`refine_loss`): reconstructs the Phase 1 latent from the extracted state variables, predicts next-step state variables, and applies the same smoothness/KL structure over the reduced latent space — this is where the Lyapunov-style stability regularization on the selected variables is incorporated.
-
-## Symbolic regression
-
-After training the above models, we derive analytical expressions for the state variables. Navigate to the ```scripts``` directory and train/evaluate the symbolic regression model. The model will be saved in a separate ```symbolic_regression``` directory in the logging folder.
-```
-./symbolic_regression_train.sh {dataset_name}
-./symbolic_regression_eval.sh {dataset_name}
+```bash
+python main.py configs/spring_mass/vit/config1.yaml --mode check
+python main.py configs/spring_mass/vit/config1.yaml --mode train
+python main.py configs/spring_mass/vit/config1.yaml --mode probe
+python main.py configs/spring_mass/vit_phase2/config1.yaml --mode train
+python eval.py configs/spring_mass/vit_phase2/config1.yaml
+python main.py configs/spring_mass/vit_phase2/config1.yaml --mode validate
 ```
 
-## Datasets
+`eval.py CONFIG --checkpoint FILE.pt` and `test.py CONFIG --checkpoint FILE.pt`
+are aliases for the current runner's test mode. Modern flags also support
+`--mode check` for data/configuration inspection without model evaluation.
+The older four-positional-argument `eval.py` interface accepts new `.pt`
+checkpoints or directories containing `best.pt`; old `.ckpt` video weights fail
+with migration guidance. Original CNN configs retain their old evaluation path.
 
-LyTimeT is evaluated on five synthetic dynamical systems with known ground-truth state variables (`collect/circular_motion`, `collect/single_pendulum`, `collect/double_pendulum`, `collect/elastic_pendulum`, `collect/reaction_diffusion`) and four real-world video datasets (`swing_stick`, with annotated ground truth, plus `air_dancer`, `lava_lamp`, and `fire_flame`, which are unannotated chaotic phenomena evaluated only via intrinsic dimension). See the [collect](collect) folder for data-generation scripts and the [datainfo](datainfo) folder for train/val/test split definitions.
+`scripts/vit_train.sh DATASET GPU_ID` trains existing `vit/config*.yaml` files
+sequentially, including the dataset's actual seed set, and writes timestamped
+logs. It runs in the foreground. Set `LYTIMET_PYTHON` to select a Python binary.
 
-## Evaluation Metrics
+Phase two requires `phase1_checkpoint` and `probe_artifact`. Checkpoint, split,
+context, seed, selected coordinates, normalization, and target-column provenance
+are checked. Use `--resume` after increasing `epochs` to continue a saved run.
+Optimizer, scheduler, and RNG state are restored. Fresh runs refuse to overwrite
+nonempty output directories; use `--output-dir` for another destination.
 
-- **Mutual Information (MI)** between extracted latent dimensions and ground-truth state variables (Gaussian kernel density estimation).
-- **Analytical Mean Squared Error (AMSE)** from a linear probe fit between extracted variables and ground truth.
-- **Intrinsic Dimension (ID)** estimated via the two-nearest-neighbor (2-NN) estimator, compared against known ground-truth dimensionality where available (see `utils/dimension.py`).
+The examples use 16 observed frames and a four-frame prediction horizon. These
+are explicit implementation choices. A benchmark comparison must hold the
+observed-frame budget fixed across methods. State exports are aligned to the
+last observed frame; the initial `context_frames - 1` frames have no complete
+context and are not exported.
 
-## Citation
+## Outputs and validation
 
-If you use this code, please cite the LyTimeT paper:
+Each run writes versioned `checkpoints/{best,last}.pt`, training history, and
+`variables/{train,val,test}/{ids,latent,state}.npy`. Checkpoint selection uses
+validation loss. TwoNN intrinsic dimension is measured separately on train and
+test state clouds, without fitting a scaler to test data. TwoNN does not silently
+set the requested selected-state dimensionality. Held-out linear-probe AMSE/R²
+is reported when a fitted artifact is available. The current runner does not
+claim to reproduce the paper's MI tables, Lite speedups, or ablation results.
+
+`--mode validate` writes paired state arrays, trajectory overlays, and normalized
+sensitivity metrics under `nuisance_validation/`. Normalization uses training
+statistics only. Brightness, texture, and occlusion conditions are evaluated
+separately; background replacement is reported unavailable without explicit
+foreground masks. The report records perturbation strengths, RNG seeds, evaluated
+trajectory IDs, and actual input-pixel changes. No thresholds are used to claim
+that a representation has passed a disentanglement test.
+
+```bash
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m unittest discover -s tests -v
+```
+
+These tests use small synthetic data. Production training and evaluation must be
+run separately before making performance or scientific claims.
+
+## Citation and license
 
 ```bibtex
 @article{yu2025lytimet,
-  title   = {LyTimeT: Towards Robust and Interpretable State-Variable Discovery},
-  author  = {Yu, Kuai and Su, Crystal and Liu, Xiang and Goldfeder, Judah and Shao, Mingyuan and Lipson, Hod},
-  journal = {arXiv preprint arXiv:2510.19716},
-  year    = {2025}
+  title={LyTimeT: Towards Robust and Interpretable State-Variable Discovery},
+  author={Yu, Kuai and Su, Crystal and Liu, Xiang and Goldfeder, Judah and Shao, Mingyuan and Lipson, Hod},
+  journal={arXiv preprint arXiv:2510.19716},
+  year={2025}
 }
 ```
 
-## License
-
-This repository is released under the MIT license. See [LICENSE](LICENSE) for additional details.
+Released under the [MIT license](LICENSE).
