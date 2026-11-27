@@ -17,6 +17,28 @@ from lytime_paper.data import FrameClipDataset
 
 
 class FrameClipDatasetTests(unittest.TestCase):
+    def test_full_trajectory_losses_weight_frames_and_forecast_samples_separately(self):
+        from lytime_paper.runner import _epoch
+
+        class KnownLosses(torch.nn.Module):
+            def compute_losses(self, frames, prediction_horizon, context_frames, **kwargs):
+                length = frames.shape[1]
+                rec, pred, lyap = torch.tensor(float(length)), torch.tensor(10. * length), torch.tensor(.1 * length)
+                return {"rec_loss": rec, "pred_loss": pred, "lyap_loss": lyap,
+                        "loss": rec + kwargs["lambda_pred"] * pred + kwargs["lambda_lyap"] * lyap,
+                        "target": frames[:, context_frames - 1:],
+                        "prediction_states": torch.zeros(1, length - context_frames - prediction_horizon + 1,
+                                                         prediction_horizon, 2)}
+
+        batches = [{"frames": torch.zeros(1, length, 3, 1, 1)} for length in (5, 7)]
+        cfg = {"model_name": "vit-tide-2", "context_frames": 2, "prediction_horizon": 1,
+               "lambda_pred": .5, "lambda_lyap": .1}
+        metrics = _epoch(KnownLosses(), batches, cfg, "cpu")
+        self.assertAlmostEqual(metrics["rec_loss"], (5 * 4 + 7 * 6) / 10)
+        self.assertAlmostEqual(metrics["pred_loss"], (50 * 3 + 70 * 5) / 8)
+        self.assertAlmostEqual(metrics["lyap_loss"], (.5 * 3 + .7 * 5) / 8)
+        self.assertAlmostEqual(metrics["loss"], metrics["rec_loss"] + .5 * metrics["pred_loss"] + .1 * metrics["lyap_loss"])
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
@@ -151,6 +173,8 @@ class FrameClipDatasetTests(unittest.TestCase):
                "image_size": [8, 8], "patch_size": 2, "latent_dim": 4,
                "embed_dim": 4, "heads": 2, "depth": 1, "decoder_channels": 4,
                "context_frames": 2, "max_frames": 2, "prediction_horizon": 1,
+               "forecast_skip_policy": "fixed_last_observed", "ranking_method": "greedy_forward",
+               "forecast_report_horizon": 2, "forecast_report_long_horizon": 4,
                "selected_dim": 2, "target_file": "states.npy", "target_fields": [0],
                "augmentation": {"brightness": 0, "texture": 0, "occlusion_probability": 0},
                "nuisance_validation": {"plot_trajectories": 0, "conditions": {
@@ -194,6 +218,36 @@ class FrameClipDatasetTests(unittest.TestCase):
                 main([str(config), "--mode", "train", "--resume"])
                 _, metadata = load_checkpoint(second / "checkpoints" / "last.pt", return_metadata=True)
                 self.assertEqual(metadata["training_state"]["completed_epoch"], 1)
+                from lytime_paper import runner
+                joint_cfg = dict(phase_two, epochs=1, phase2_encoder="finetune", export_after_train=False)
+                joint_path = self.root / "runs" / "joint"
+                config.write_text(yaml.safe_dump(joint_cfg))
+                make_dataset = runner.make_dataset
+
+                def training_splits_only(configuration, split, **kwargs):
+                    self.assertNotEqual(split, "test", "Calibration must never consume a test dataset")
+                    return make_dataset(configuration, split, **kwargs)
+
+                with mock.patch.object(runner, "make_dataset", side_effect=training_splits_only):
+                    main([str(config), "--mode", "train", "--output-dir", str(joint_path)])
+                joint = load_checkpoint(joint_path / "checkpoints" / "last.pt")
+                initial = load_checkpoint(first / "checkpoints" / "best.pt")
+                self.assertFalse(bool(joint.encoder_frozen))
+                self.assertFalse(torch.equal(joint.patch_embedding.weight, initial.patch_embedding.weight))
+                for key in ("selected_mask", "center", "scale"):
+                    self.assertTrue(torch.equal(getattr(joint, key), getattr(model, key)))
+                readout = json.loads((joint_path / "current_readout.json").read_text())
+                self.assertEqual(readout["train_trajectory_ids"], [0])
+                self.assertEqual(readout["val_trajectory_ids"], [1])
+                self.assertEqual(readout["source"]["phase2_encoder"], "finetune")
+                with mock.patch.object(runner, "fit_active_readout", side_effect=AssertionError("Test must reuse calibration")):
+                    main([str(config), "--mode", "test", "--output-dir", str(joint_path)])
+                exported = json.loads((joint_path / "variables" / "metadata.json").read_text())["splits"]["test"]
+                self.assertIn("current_readout", exported)
+                self.assertIn("initial_probe", exported)
+                forecast = json.loads((joint_path / "test_forecasts.json").read_text())
+                self.assertTrue(forecast["common"]["available"])
+                self.assertIn("physical_mse_per_target", forecast["long"])
                 phase_two["context_frames"] = 1
                 config.write_text(yaml.safe_dump(phase_two))
                 with self.assertRaisesRegex(ValueError, "mismatch"):

@@ -9,8 +9,10 @@ figures. Earlier variational checkpoints are incompatible and are rejected.
 Phase one uses spatial and temporal attention while retaining patch tokens,
 then pools to a deterministic state. A residual MLP recursively advances that
 state. Reconstruction and K-step prediction train together. Phase two selects
-coordinates with supervised linear probes, freezes the encoder, and refines
-the decoder and transition with reconstruction, prediction, and Lyapunov losses.
+coordinates with supervised linear probes and refines the decoder and transition
+with reconstruction, prediction, and Lyapunov losses. `phase2_encoder: frozen`
+keeps the encoder fixed; `finetune` jointly updates it. Both modes keep the
+selected indices and initial training mean/scale fixed throughout refinement.
 
 ## Data and time alignment
 
@@ -67,13 +69,17 @@ different metadata are not silently accepted.
 Use `--resume` to continue the run's last checkpoint after increasing `epochs`,
 or `--resume /absolute/path/last.pt` to specify it. Exact epoch-boundary resume
 restores optimizer, scheduler, Python/NumPy/Torch RNG state, selected coordinates,
-and frozen encoder state. Configuration, split, seed, phase, context, and model
+and the encoder mode. Configuration, split, seed, phase, context, and model
 architecture are checked. Fresh training refuses to overwrite a nonempty run
 directory; `--output-dir` selects another destination. `--device cpu` is
 available for small checks; the examples request CUDA for training.
 
 Each run saves `checkpoints/{last,best}.pt`, `history.jsonl`, and `run_config.json`.
-The best checkpoint is selected only using validation loss. After training,
+Training runs the configured full 1000 epochs, with no update cap or early stop.
+The best checkpoint is selected only using validation loss. Validation and test
+losses use full trajectories, batch size one, and aggregate reconstruction by
+observed-state count and prediction/Lyapunov terms by forecast sample count.
+After training,
 `variables/{train,val,test}/{ids,latent,state}.npy` contain full encoder states
 and active states; `variables/metadata.json` describes the alignment and selected
 coordinate order. Train and test TwoNN estimates are computed separately, without
@@ -82,28 +88,101 @@ combining splits. Degenerate point clouds produce an explicit undefined result.
 held-out linear-probe AMSE/R². Reconstruction loss alone is not a long-horizon
 forecast score; the reported `pred_loss` evaluates the configured K-step horizon.
 
+Both phase-two encoder modes fit an affine physical readout with an intercept
+from the current best checkpoint's clean training active states. Validation
+only scores this map; coordinates are never reranked and active states are not
+normalized again. `current_readout.json` and `readouts/CHECKPOINT_SHA.json` bind
+the calibration to the exact current and initial checkpoint, initial probe,
+target contents, split, selected coordinates, and original normalization.
+Artifacts include train/validation row-ID hashes and trajectory IDs. Test mode
+reuses this artifact; if missing, it first creates one from train/validation only.
+Test labels are never passed to the fit function.
+
+Exports include `physical_readout.npy`. Held-out metrics distinguish
+`current_readout` from `initial_probe`, whose coefficients can become stale when
+the encoder is finetuned. `validation_forecasts.json` and `test_forecasts.json`
+score 16-frame forecasts at offsets 0,20,40 where available, and a first-anchor
+rollout up to 58 frames. They report pixel and physical errors, persistence,
+temporal variance, and both physical readouts. These reports do not select a
+checkpoint. Calibration also records initial/current state means, standard
+deviations, covariance eigenvalues, energy, coefficient norms, and design
+condition numbers. Joint finetuning can contract latent scale and compensate
+in the decoder/readout; good pixel error or calibrated R² alone does not rule
+that out.
+
 ## Explicit implementation choices
 
 The paper does not supply every architecture or training detail. The example
-configuration uses C=16, K=4, a 64-dimensional latent, six attention blocks,
-eight heads, 16-pixel patches, and AdamW with zero weight decay. The benchmark
-adapter may choose a different C for a shared observed-frame budget. These
-choices must be held fixed and reported in comparisons. All are configurable;
-they are not evidence of the original experiment settings.
+configuration uses C=2, K=8, a 64-dimensional latent, six attention blocks,
+eight heads, 16-pixel patches, batch size eight, stride one, gradient clipping
+at norm one, and AdamW with zero weight decay. Phase-one learning rate is .001
+with decay epochs 20,50,100,300,600; phase two uses .0003 and 20,50,100,300.
+Both train for 1000 epochs. The benchmark shares the two-frame observation budget. These
+choices must be held fixed and reported in comparisons. `max_frames=16` retains
+the positional capacity of the tested architecture; it does not expand the
+observed context beyond C=2. This compact model has 882,051 parameters, versus
+approximately 102M reported in the paper's Table 3. Its two-frame context also
+differs from the reported T=16 setting. All are configurable; they are not
+evidence of the original experiment settings or a reproduction of that model.
 
-Coordinate ranking uses the maximum positive validation R² of per-coordinate,
-per-target affine probes; ties follow coordinate index. A fitted artifact records
+`ranking_method: max_positive` uses the maximum positive validation R² of
+per-coordinate, per-target affine probes. `greedy_forward`, used by the examples,
+adds coordinates by multivariate mean validation R² with all coefficients fitted
+on training rows. Ties follow coordinate index. A fitted artifact records
 the full ranking separately in `ranked_indices`. Selected-coordinate artifacts
 and model active-state exports both use ascending coordinate index. Inactive full-state coordinates
 are fixed to training means after every transition. Phase-two active coordinates
 are standardized using training statistics.
 
 The Lyapunov term uses fixed `W=I` in this standardized coordinate system,
-penalizing increases of squared state norm. The example weight is 0.1. This
+penalizing increases of squared state norm. The bounded comparison selected
+`phase2_encoder: frozen` and `lambda_lyap: 30.0`. These are engineering choices
+supported by the measured screening budget, not recovered publication settings. This
 choice avoids a freely trainable W collapsing to zero; it is a soft penalty, not
 a guarantee of global contraction or a claim that every physical system is
 contractive. TwoNN uses the direct maximum-likelihood distance-ratio estimator;
-it does not set `selected_dim` automatically.
+it does not set `selected_dim` automatically. `forecast_skip_policy` accepts
+`fixed_last_observed` (the example default) or `none`; reconstruction retains
+its encoder patch skips in either case.
+
+The separate bounded selection harness uses common 16-frame pixel MSE to choose
+pilot checkpoints; production uses the weighted reconstruction/prediction/
+Lyapunov validation objective. Production examples use the original per-seed
+splits. The pilot excluded the union of test trajectories across compared seeds.
+These validation and split differences must be recorded when comparing results.
+
+## Bounded selection and its limits
+
+The spring-mass screen used 6000 phase-one updates followed by 2400 phase-two
+updates, batch size eight, and seeds 1,3,4. All tuning excluded the union of the
+three official test splits. The chosen phase-two rule is greedy forward selection,
+two active coordinates, a frozen encoder, and Lyapunov weight 30. The pixel-best
+checkpoint was step 2400 for each of these three runs.
+
+| Seed | Pixel MSE, 16 frames | Motion variance ratio, 16 frames | Encoded R², position / velocity | Pixel MSE, 58 frames | Physical MSE / training variance, position / velocity, 58 frames |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 0.00931118 | 0.09233 | 0.89907 / 0.97636 | 0.01401303 | 3.28583 / 0.76930 |
+| 3 | 0.01102534 | 0.31215 | 0.46303 / 0.98772 | 0.02125105 | 317.06834 / 11.66480 |
+| 4 | 0.01066650 | 0.19523 | 0.22913 / 0.95978 | 0.01276045 | 11.98869 / 21.90632 |
+
+All three clear the declared common-horizon motion floor of 0.05 and beat pixel
+persistence at that horizon. The unweighted mean 16-frame pixel MSE is
+0.01033434 (mean ratio to persistence 0.67609). The selected coordinates have
+positive encoded R² for both variables, but position information varies greatly
+by seed. Mean 58-frame pixel MSE is 0.01600818, and seed 3 is worse than pixel
+persistence at this horizon. Physical forecasts remain inaccurate, especially
+on seeds 3 and 4; finite errors and preserved motion do not establish stability.
+
+Weight 100 had slightly lower mean 16-frame pixel error, but its pixel-best
+seed-4 checkpoint had a motion ratio of only 0.000644, failing the unchanged
+motion floor. Lower weights could improve short-horizon pixels while allowing
+large physical-state drift. The tested joint-finetuning variants degraded
+encoded physical information despite recalibrating their readouts. These
+observations justify the chosen admissible finalist within this budget, not a
+global optimum. The full 1000-epoch campaign must measure actual performance;
+longer training is not a guarantee that these shortcomings disappear. Fixed
+`W=I`, the two-dimensional prior, the compact architecture, and C=2 remain
+implementation assumptions, and no original experimental code was recovered.
 
 Clip-consistent brightness, texture, and occlusion augmentation is configured
 explicitly. Background replacement requires `foreground_mask_dir` containing
@@ -147,7 +226,7 @@ dependency, so the benchmark uses the same report implementation.
 Run these from `neural-state-variables-v4-eval`, using its writable `configs`
 directory. Keep the same fresh output directory throughout the sequence. The
 benchmark examples use a two-frame observed context for comparison with other
-methods; this differs from the standalone sixteen-frame examples above.
+methods, matching the standalone examples above.
 
 ```bash
 python representation.py -config configs/spring_mass/trial1/vit_tide.yaml -mode train --output-dir outputs_vit_rerun

@@ -3,9 +3,9 @@ seed: 4
 if_cuda: true
 gamma: 0.5
 log_dir: ../logs
-train_batch: 4
-val_batch: 4
-test_batch: 4
+train_batch: 8
+val_batch: 1
+test_batch: 1
 num_workers: 4
 model_name: vit-tide
 data_filepath: ../data
@@ -18,9 +18,9 @@ latent_dim: 64
 depth: 6
 heads: 8
 max_frames: 16
-context_frames: 16
-prediction_horizon: 4
-clip_stride: 20
+context_frames: 2
+prediction_horizon: 8
+clip_stride: 1
 window_batch_size: 16
 dropout: 0.0
 lambda_pred: 1.0
@@ -46,3 +46,5 @@ augmentation:
   occlusion_probability: 0.25
   occlusion_fraction: 0.15
   background_probability: 0.0
+ranking_method: greedy_forward
+forecast_skip_policy: fixed_last_observed

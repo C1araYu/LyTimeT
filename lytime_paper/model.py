@@ -2,7 +2,8 @@
 
 The article does not specify numerical architecture settings or forecast skips.
 Defaults here are implementation choices. Forecasts keep the last observed
-patch features fixed; they never use future target features. One transition
+patch features fixed by default; the optional "none" policy omits forecast skips.
+Neither policy uses future target features. One transition
 advances one raw video frame, with no paired-image or fractional-time offsets.
 """
 
@@ -108,7 +109,7 @@ class LyTimeT(nn.Module):
                  depth=6, heads=8, max_frames=None, dropout=0.0,
                  in_channels=3, embed_dim=None, mlp_ratio=4,
                  transition_hidden_dim=None, transition_depth=2,
-                 decoder_channels=None):
+                 decoder_channels=None, forecast_skip_policy="fixed_last_observed"):
         super().__init__()
         image_size = tuple(int(v) for v in image_size)
         token_dim = latent_dim if embed_dim is None else int(embed_dim)
@@ -124,12 +125,18 @@ class LyTimeT(nn.Module):
             raise ValueError("Dimensions/depths must be positive and embed_dim divisible by heads")
         if not 0 <= dropout < 1 or mlp_ratio <= 0:
             raise ValueError("dropout must be in [0,1) and mlp_ratio positive")
+        if forecast_skip_policy not in ("fixed_last_observed", "none"):
+            raise ValueError("forecast_skip_policy must be fixed_last_observed or none")
+        self.forecast_skip_policy = forecast_skip_policy
         self.config = dict(image_size=list(image_size), patch_size=int(patch_size),
                            latent_dim=int(latent_dim), depth=int(depth), heads=int(heads),
                            max_frames=capacity, dropout=float(dropout), in_channels=int(in_channels),
                            embed_dim=token_dim, mlp_ratio=float(mlp_ratio),
                            transition_hidden_dim=hidden, transition_depth=int(transition_depth),
                            decoder_channels=channels)
+        # Preserve the existing checkpoint configuration exactly for the default.
+        if forecast_skip_policy != "fixed_last_observed":
+            self.config["forecast_skip_policy"] = forecast_skip_policy
         self.image_size, self.latent_dim = image_size, int(latent_dim)
         self.max_frames, self.in_channels = capacity, int(in_channels)
         self.grid_size = tuple(v // patch_size for v in image_size)
@@ -162,7 +169,7 @@ class LyTimeT(nn.Module):
 
     def get_method(self):
         return {"phase": self.phase,
-                "time_unit": "one raw frame", "forecast_skip_policy": "fixed_last_observed",
+                "time_unit": "one raw frame", "forecast_skip_policy": self.forecast_skip_policy,
                 "selection_lift": "inactive training means", "lyapunov_W": "fixed_identity",
                 "encoder_frozen": bool(self.encoder_frozen)}
 
@@ -188,7 +195,9 @@ class LyTimeT(nn.Module):
         return self
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
-        result = super().load_state_dict(state_dict, strict=strict, assign=assign)
+        # PyTorch 2.0 (the original environment) has no assign keyword.
+        options = {"assign": True} if assign else {}
+        result = super().load_state_dict(state_dict, strict=strict, **options)
         self._set_encoder_frozen(bool(self.encoder_frozen))
         return result
 
@@ -289,7 +298,8 @@ class LyTimeT(nn.Module):
         if int(horizon) != horizon or horizon < 0:
             raise ValueError("horizon must be a nonnegative integer")
         states, skip = self.encode_clip(observed_frames)
-        state, context = self._restrict_state(states[:, -1]), skip[:, -1]
+        state = self._restrict_state(states[:, -1])
+        context = skip[:, -1] if self.forecast_skip_policy == "fixed_last_observed" else None
         images, active = [], []
         for _ in range(int(horizon)):
             state = self.step_state(state)
@@ -327,7 +337,8 @@ class LyTimeT(nn.Module):
         reconstruction = self.decode_state(latent, skip)
         rec_loss = (reconstruction - target_frames).square().sum(dim=(-3, -2, -1)).mean()
         anchors = target_frames.shape[1] - horizon
-        state, context = latent[:, :anchors], skip[:, :anchors]
+        state = latent[:, :anchors]
+        context = skip[:, :anchors] if self.forecast_skip_policy == "fixed_last_observed" else None
         pred_terms, lyap_terms, predictions, prediction_states = [], [], [], []
         for step in range(1, horizon + 1):
             previous = self.active_state(state)

@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import yaml
 
-def create_config(dataset_name, seed=1, epochs=800):
+def create_config(dataset_name, seed=1, epochs=1000):
     """创建配置文件"""
     config = {
         'lr': 0.001,
@@ -15,16 +15,20 @@ def create_config(dataset_name, seed=1, epochs=800):
         'if_cuda': True,
         'gamma': 0.5,
         'log_dir': '../logs',
-        'train_batch': 4,
-        'val_batch': 4,
-        'test_batch': 4,
+        'train_batch': 8,
+        'val_batch': 1,
+        'test_batch': 1,
         'num_workers': 8,
         'model_name': 'vit-tide',
         'data_filepath': '../data',
         'dataset': dataset_name,
-        'context_frames': 16,
-        'prediction_horizon': 4,
+        'context_frames': 2,
+        'prediction_horizon': 8,
         'max_frames': 16,
+        'clip_stride': 1,
+        'gradient_clip': 1.0,
+        'forecast_skip_policy': 'fixed_last_observed',
+        'ranking_method': 'greedy_forward',
         'image_size': [128, 128],
         'patch_size': 16,
         'latent_dim': 64,

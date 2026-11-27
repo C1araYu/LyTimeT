@@ -1,12 +1,15 @@
 """Synthetic behavioral checks; no datasets, pretrained weights, or training runs."""
 
 import copy
+from pathlib import Path
+import tempfile
 import unittest
 
 import torch
 from torch import nn
 
 from lytime_paper.augmentations import ClipAugmentations
+from lytime_paper.checkpoints import load_checkpoint, save_checkpoint
 from lytime_paper.model import LyTimeT
 
 
@@ -21,9 +24,9 @@ def tiny_model(**kwargs):
 class ClockModel(LyTimeT):
     """Known transition/decoder make temporal target shifts testable exactly."""
 
-    def __init__(self):
+    def __init__(self, **kwargs):
         super().__init__(image_size=(2, 2), patch_size=2, latent_dim=2,
-                         depth=1, heads=1, in_channels=1, decoder_channels=4)
+                         depth=1, heads=1, in_channels=1, decoder_channels=4, **kwargs)
         self.increment = nn.Parameter(torch.tensor(1.0))
         self.seen_skips = []
 
@@ -32,7 +35,7 @@ class ClockModel(LyTimeT):
         return torch.stack([clock, clock * 0], dim=-1), clock[..., None, None, None]
 
     def decode_state(self, full_states, skip_features=None):
-        self.seen_skips.append(skip_features.detach().clone())
+        self.seen_skips.append(None if skip_features is None else skip_features.detach().clone())
         return full_states[..., :1, None, None].expand(*full_states.shape[:-1], 1, 2, 2)
 
     def step_state(self, full_states):
@@ -107,6 +110,79 @@ class ModelTests(unittest.TestCase):
         for skip in model.seen_skips[1:]:
             torch.testing.assert_close(skip.flatten(), torch.tensor([0., 1., 2.]))
         self.assertEqual(states.shape, (1, 3, 2))
+
+    def test_none_policy_omits_forecast_skips_and_preserves_reconstruction_skips(self):
+        model = ClockModel(forecast_skip_policy="none")
+        frames = torch.arange(5.0).reshape(1, 5, 1, 1, 1).expand(1, 5, 1, 2, 2)
+        predicted, states = model.forecast(frames[:, :2], 3)
+        torch.testing.assert_close(predicted[0, :, 0, 0, 0], torch.tensor([2., 3., 4.]))
+        self.assertEqual(states.shape, (1, 3, 2))
+        self.assertEqual(model.seen_skips, [None] * 3)
+        for context in (None, 2):
+            with self.subTest(context_frames=context):
+                model.seen_skips.clear()
+                losses = model.compute_losses(frames, 2, context_frames=context)
+                start = 0 if context is None else context - 1
+                torch.testing.assert_close(model.seen_skips[0].flatten(),
+                                           torch.arange(float(start), 5.))
+                self.assertEqual(model.seen_skips[1:], [None, None])
+                self.assertEqual(losses["rec_loss"].item(), 0)
+                self.assertEqual(losses["pred_loss"].item(), 0)
+        model.seen_skips.clear()
+        model(frames)
+        torch.testing.assert_close(model.seen_skips[0].flatten(), torch.arange(5.))
+
+    def test_none_forecast_has_state_gradients_without_patch_skip_gradients(self):
+        model = tiny_model(forecast_skip_policy="none").eval()
+        frames = torch.rand(2, 4, 3, 8, 8)
+        losses = model.compute_losses(frames, 2)
+        losses["pred_loss"].backward()
+        self.assertIsNone(model.decoder.skip_projection.weight.grad)
+        self.assertGreater(model.decoder.seed.weight.grad.abs().sum().item(), 0)
+        self.assertGreater(model.transition.net[-1].weight.grad.abs().sum().item(), 0)
+        self.assertGreater(model.patch_embedding.weight.grad.abs().sum().item(), 0)
+        model.zero_grad(set_to_none=True)
+        model.compute_losses(frames, 2)["rec_loss"].backward()
+        self.assertGreater(model.decoder.skip_projection.weight.grad.abs().sum().item(), 0)
+
+    def test_forecast_policy_config_and_checkpoint_roundtrip(self):
+        frames = torch.rand(1, 3, 3, 8, 8)
+        default = tiny_model().eval()
+        explicit = tiny_model(forecast_skip_policy="fixed_last_observed").eval()
+        explicit.load_state_dict(default.state_dict(), strict=True)
+        self.assertNotIn("forecast_skip_policy", default.config)
+        self.assertEqual(default.config, explicit.config)
+        self.assertEqual(default.get_method()["forecast_skip_policy"], "fixed_last_observed")
+        with torch.no_grad():
+            for actual, expected in zip(explicit.forecast(frames, 2), default.forecast(frames, 2)):
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            implicit_losses = default.compute_losses(frames, 1)
+            for name, value in explicit.compute_losses(frames, 1).items():
+                torch.testing.assert_close(value, implicit_losses[name], atol=0, rtol=0)
+        no_skips = tiny_model(forecast_skip_policy="none").eval()
+        self.assertEqual(no_skips.config["forecast_skip_policy"], "none")
+        self.assertEqual(no_skips.get_method()["forecast_skip_policy"], "none")
+        with tempfile.TemporaryDirectory() as folder:
+            for policy, model in (("fixed_last_observed", default), ("none", no_skips)):
+                with self.subTest(policy=policy):
+                    path = Path(folder) / (policy + ".pt")
+                    save_checkpoint(path, model)
+                    payload = torch.load(path, weights_only=True)
+                    self.assertEqual("forecast_skip_policy" in payload["config"], policy == "none")
+                    restored = load_checkpoint(path).eval()
+                    self.assertEqual(restored.config, model.config)
+                    self.assertEqual(restored.forecast_skip_policy, policy)
+                    with torch.no_grad():
+                        for actual, expected in zip(restored.forecast(frames, 2),
+                                                    model.forecast(frames, 2)):
+                            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                    if policy == "fixed_last_observed":
+                        load_checkpoint(path, model=explicit)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "config"):
+                            load_checkpoint(path, model=explicit)
+        with self.assertRaisesRegex(ValueError, "forecast_skip_policy"):
+            tiny_model(forecast_skip_policy="future_target")
 
     def test_selected_subspace_is_closed_and_roundtrips_strictly(self):
         model = tiny_model()

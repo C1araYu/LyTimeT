@@ -7,9 +7,12 @@ import unittest
 import numpy as np
 import torch
 
-from lytime_paper.probing import (evaluate_probe, fit_probe_ranking,
+from lytime_paper.probing import (GREEDY_RANKING_METHOD, RANKING_METHOD,
+                                evaluate_probe, fit_probe_ranking,
                                 load_probe_artifact, predict_probe,
-                                save_probe_artifact, validate_probe_artifact)
+                                save_probe_artifact, validate_probe_artifact,
+                                fit_active_readout, predict_active_readout, evaluate_active_readout,
+                                save_active_readout, load_active_readout, validate_active_readout)
 from lytime_paper.checkpoints import load_checkpoint, save_checkpoint
 from lytime_paper.model import LyTimeT
 
@@ -23,6 +26,37 @@ def example():
 
 
 class ProbeTests(unittest.TestCase):
+    def test_current_readout_uses_train_only_intercept_and_exposes_state_contraction(self):
+        x = np.array([[2, 3], [3, 3], [2, 4], [4, 5], [6, 3]], dtype=float)
+        vx = np.array([[1, 6], [2, 2], [4, 1]], dtype=float)
+        coefficients, intercept = np.array([[2, -3], [4, 1]]), np.array([7, -6])
+        y, vy = x @ coefficients + intercept, vx @ coefficients + intercept
+        arguments = dict(train_ids=[[0, t] for t in range(len(x))],
+                         val_ids=[[1, t] for t in range(len(vx))], selected_indices=[2, 7],
+                         source={"checkpoint_sha256": "a" * 64}, initial_train_states=x)
+        readout = fit_active_readout(x, y, vx, vy, **arguments)
+        changed = fit_active_readout(x, y, vx, 2 * vy + 5, **arguments)
+        self.assertEqual(readout["coefficients"], changed["coefficients"])
+        self.assertEqual(readout["intercept"], changed["intercept"])
+        np.testing.assert_allclose(readout["coefficients"], coefficients, atol=1e-12)
+        np.testing.assert_allclose(readout["intercept"], intercept, atol=1e-12)
+        np.testing.assert_allclose(predict_active_readout(vx, readout), vy)
+        self.assertLess(evaluate_active_readout(vx, vy, readout)["amse"], 1e-20)
+        contracted = fit_active_readout(x * 1e-4, y, vx * 1e-4, vy, **arguments)
+        np.testing.assert_allclose(contracted["coefficient_norm_per_target"],
+                                   np.asarray(readout["coefficient_norm_per_target"]) * 1e4, rtol=1e-8)
+        np.testing.assert_allclose(contracted["current_train_state_statistics"]["variance_over_initial_per_coordinate"], [1e-8, 1e-8])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "readout.json"
+            save_active_readout(path, readout)
+            self.assertEqual(load_active_readout(path), readout)
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            fit_active_readout(x, y, vx, vy, **dict(arguments, val_ids=[[0, t] for t in range(len(vx))]))
+        invalid = copy.deepcopy(readout)
+        invalid["selected_indices"] = [2, 2]
+        with self.assertRaisesRegex(ValueError, "indices"):
+            validate_active_readout(invalid)
+
     def test_training_statistics_and_physical_probe_roundtrip(self):
         x, y, vx, vy = example()
         artifact = fit_probe_ranking(x, y, vx, vy, 1,
@@ -110,6 +144,139 @@ class ProbeTests(unittest.TestCase):
             fit_probe_ranking(x, np.ones_like(y), vx, vy, 1)
         with self.assertRaisesRegex(ValueError, 'constant'):
             fit_probe_ranking(x, y, vx, np.ones_like(vy), 1)
+
+
+class GreedyProbeTests(unittest.TestCase):
+    @staticmethod
+    def complementary_example():
+        from itertools import product
+        position, velocity, noise = np.array(list(product((-1., 1.), repeat=3))).T
+        # Two accurate position coordinates outrank a noisier velocity coordinate
+        # individually, but choosing both discards all information about velocity.
+        x = np.column_stack((position, position + .1 * noise,
+                             velocity + .5 * noise, np.ones_like(position)))
+        y = np.column_stack((position, velocity))
+        return x, y
+
+    def test_complementary_coordinates_replace_redundant_position(self):
+        x, y = self.complementary_example()
+        default = fit_probe_ranking(x, y, x, y, 2)
+        greedy = fit_probe_ranking(x, y, x, y, 2, ranking_method='greedy_forward')
+        self.assertEqual(default['selected_indices'], [0, 1])
+        self.assertEqual(greedy['selected_indices'], [0, 2])
+        self.assertEqual(greedy['ranked_indices'], [0, 2, 1, 3])
+        self.assertEqual(greedy['ranking_method'], GREEDY_RANKING_METHOD)
+        self.assertEqual(len(greedy['forward_selection_steps']), x.shape[1])
+        self.assertLess(default['selected_probe_validation_r2'][1], 1e-12)
+        self.assertGreater(greedy['selected_probe_validation_r2'][1], .79)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'greedy.json'
+            save_probe_artifact(path, greedy)
+            loaded = load_probe_artifact(path)
+            self.assertEqual(loaded, greedy)
+            np.testing.assert_allclose(predict_probe(x, loaded, selected=True),
+                                       predict_probe(x, greedy, selected=True))
+            self.assertLess(evaluate_probe(x, y, loaded, selected=True)['amse'], .21)
+
+    def test_default_artifacts_remain_unchanged_and_old_schema_is_readable(self):
+        default = fit_probe_ranking(*example(), 1)
+        for name in ('max_positive', 'univariate', RANKING_METHOD):
+            self.assertEqual(fit_probe_ranking(*example(), 1, ranking_method=name), default)
+        self.assertEqual(default['schema_version'], 1)
+        self.assertNotIn('forward_selection_steps', default)
+        self.assertIs(validate_probe_artifact(default), default)
+        expected = fit_probe_ranking(*example(), 1, ranking_method='greedy_forward')
+        self.assertEqual(fit_probe_ranking(*example(), 1,
+                                          ranking_method=GREEDY_RANKING_METHOD), expected)
+        for invalid in ('unsupported', None, True, []):
+            with self.subTest(method=invalid), self.assertRaisesRegex(ValueError, 'ranking_method'):
+                fit_probe_ranking(*example(), 1, ranking_method=invalid)
+
+    def test_validation_selects_but_does_not_fit_coefficients(self):
+        x = np.array([[-1, -1], [-1, 1], [1, -1], [1, 1]], dtype=float)
+        y = 7 + x.sum(axis=1, keepdims=True)
+        vx = np.array([[-2, 2], [-1, 1], [1, -1], [2, -2]], dtype=float)
+        first = fit_probe_ranking(x, y, vx, 7 + vx[:, :1], 1, ranking_method='greedy_forward')
+        second = fit_probe_ranking(x, y, vx, 7 + vx[:, 1:], 1, ranking_method='greedy_forward')
+        self.assertEqual(first['selected_indices'], [0])
+        self.assertEqual(second['selected_indices'], [1])
+        for key in ('univariate_coefficients', 'full_probe_coefficients',
+                    'latent_center', 'latent_scale', 'target_center', 'target_scale'):
+            self.assertEqual(first[key], second[key])
+        for artifact in (first, second):
+            selected = artifact['selected_indices']
+            design = np.column_stack((np.ones(len(x)), x[:, selected]))
+            coefficients = np.linalg.lstsq(design, y, rcond=None)[0]
+            expected = np.column_stack((np.ones(len(vx)), vx[:, selected])) @ coefficients
+            np.testing.assert_allclose(predict_probe(vx, artifact, selected=True), expected)
+
+    def test_compressed_forward_scores_match_direct_training_ols(self):
+        rng = np.random.default_rng(811)
+        # Include duplicate and constant coordinates and validation mean shift.
+        x = rng.normal(size=(47, 6))
+        vx = rng.normal(size=(31, 6)) + .3
+        x[:, 1], vx[:, 1] = x[:, 0], vx[:, 0]
+        x[:, 5], vx[:, 5] = 3, 3
+        coefficients = rng.normal(size=(6, 2))
+        y = 13 + x @ coefficients + rng.normal(size=(47, 2)) * .2
+        vy = 13 + vx @ coefficients + rng.normal(size=(31, 2)) * .2
+        artifact = fit_probe_ranking(x, y, vx, vy, 3, ranking_method='greedy_forward')
+        tx = (x - artifact['latent_center']) / artifact['latent_scale']
+        ty = (y - artifact['target_center']) / artifact['target_scale']
+        validation_x = (vx - artifact['latent_center']) / artifact['latent_scale']
+        validation_y = (vy - artifact['target_center']) / artifact['target_scale']
+        variance = ((validation_y - validation_y.mean(axis=0)) ** 2).sum(axis=0)
+        prefix = []
+        for step in artifact['forward_selection_steps']:
+            direct_scores = []
+            for candidate in step['candidate_indices']:
+                columns = prefix + [candidate]
+                probe = np.linalg.lstsq(tx[:, columns], ty, rcond=None)[0]
+                residual = validation_y - validation_x[:, columns] @ probe
+                direct_scores.append(1 - (residual ** 2).sum(axis=0) / variance)
+            np.testing.assert_allclose(step['validation_r2_per_candidate_target'],
+                                       direct_scores, atol=1e-12, rtol=1e-12)
+            mean_scores = np.mean(direct_scores, axis=1)
+            best = np.flatnonzero(mean_scores >= mean_scores.max() - 1e-12)[0]
+            self.assertEqual(step['selected_index'], step['candidate_indices'][best])
+            prefix.append(step['selected_index'])
+        self.assertEqual(prefix, artifact['ranked_indices'])
+        self.assertEqual(artifact['selected_indices'], sorted(prefix[:3]))
+
+    def test_negative_validation_scores_are_not_clipped(self):
+        x, y, vx, vy = example()
+        artifact = fit_probe_ranking(x, y, vx, vy + 100, 2, ranking_method='greedy_forward')
+        self.assertTrue(all(score < 0 for score in artifact['ranking_scores']))
+        for step in artifact['forward_selection_steps']:
+            best = step['candidate_indices'].index(step['selected_index'])
+            self.assertEqual(artifact['ranking_scores'][step['selected_index']],
+                             np.mean(step['validation_r2_per_candidate_target'][best]))
+
+    def test_corrupt_forward_artifacts_fail_validation(self):
+        x, y = self.complementary_example()
+        artifact = fit_probe_ranking(x, y, x, y, 2, ranking_method='greedy_forward')
+        changes = [
+            lambda a: a.update(ranking_method='unsupported'),
+            lambda a: a.pop('forward_selection_steps'),
+            lambda a: a['forward_selection_steps'].pop(),
+            lambda a: a.update(ranking_tie_atol=1),
+            lambda a: a.update(ranking_score_semantics='univariate'),
+            lambda a: a['forward_selection_steps'][0].update(candidate_indices=[1, 0, 2, 3]),
+            lambda a: a['forward_selection_steps'][1].update(selected_index=1),
+            lambda a: a['forward_selection_steps'][0].update(selected_index=False),
+            lambda a: a['forward_selection_steps'][0]['validation_r2_per_candidate_target'][0]
+                .__setitem__(0, float('nan')),
+            lambda a: a['forward_selection_steps'][0]['validation_r2_per_candidate_target'][0]
+                .__setitem__(0, 2),
+            lambda a: a['ranking_scores'].__setitem__(0, 2),
+            lambda a: a.update(ranked_indices=[0, 1, 2, 3]),
+            lambda a: a.update(selected_indices=[2, 0]),
+        ]
+        for index, change in enumerate(changes):
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                bad = copy.deepcopy(artifact)
+                change(bad)
+                validate_probe_artifact(bad)
 
 
 class CheckpointTests(unittest.TestCase):

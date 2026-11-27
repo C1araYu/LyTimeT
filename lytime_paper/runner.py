@@ -19,13 +19,16 @@ from .data import FrameClipDataset
 from .intrinsic_dimension import two_nn
 from .model import LyTimeT
 from .probing import (evaluate_probe, fit_probe_ranking, load_probe_artifact,
-                      save_probe_artifact, validate_probe_artifact)
+                      save_probe_artifact, validate_probe_artifact,
+                      RANKING_METHOD, GREEDY_RANKING_METHOD,
+                      active_state_statistics, fit_active_readout, predict_active_readout,
+                      evaluate_active_readout, save_active_readout, load_active_readout, predict_probe)
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 MODEL_KEYS = ("image_size", "patch_size", "latent_dim", "depth", "heads", "max_frames",
               "dropout", "in_channels", "embed_dim", "mlp_ratio", "transition_hidden_dim",
-              "transition_depth", "decoder_channels")
+              "transition_depth", "decoder_channels", "forecast_skip_policy")
 
 
 def _path(value):
@@ -51,16 +54,36 @@ def _settings(cfg):
     name = cfg.get("model_name")
     if name not in {"vit-tide", "vit-tide-2"}:
         raise ValueError("This runner accepts model_name vit-tide or vit-tide-2")
-    context = int(cfg.get("context_frames", 16))
-    horizon = int(cfg.get("prediction_horizon", 4))
+    context = int(cfg.get("context_frames", 2))
+    horizon = int(cfg.get("prediction_horizon", 8))
     if context < 1 or horizon < 1:
         raise ValueError("context_frames and prediction_horizon must be positive")
+    if cfg.get("phase2_encoder", "frozen") not in {"frozen", "finetune"}:
+        raise ValueError("phase2_encoder must be frozen or finetune")
+    _ranking_method(cfg)
     model_cfg = {key: cfg[key] for key in MODEL_KEYS if key in cfg}
     model_cfg.setdefault("image_size", [128, 128])
     model_cfg.setdefault("max_frames", context)
     if model_cfg["max_frames"] < context:
         raise ValueError("max_frames must be at least context_frames")
     return (1 if name == "vit-tide" else 2), context, horizon, model_cfg
+
+
+def _ranking_method(cfg):
+    methods = {"max_positive": RANKING_METHOD, "univariate": RANKING_METHOD, RANKING_METHOD: RANKING_METHOD,
+               "greedy_forward": GREEDY_RANKING_METHOD, GREEDY_RANKING_METHOD: GREEDY_RANKING_METHOD}
+    name = cfg.get("ranking_method", "max_positive")
+    if name not in methods:
+        raise ValueError("ranking_method must be max_positive or greedy_forward")
+    return methods[name]
+
+
+def _target_sha256(cfg, dataset):
+    value = cfg.get("target_file", "auto")
+    path = Path("states.npy" if value == "auto" else value)
+    if not path.is_absolute():
+        path = dataset.dataset_root / path
+    return _sha256(path)
 
 
 def make_dataset(cfg, split, *, full_trajectories=False, labels=False):
@@ -77,7 +100,7 @@ def make_dataset(cfg, split, *, full_trajectories=False, labels=False):
         data_root=_path(cfg["data_filepath"]), dataset=cfg["dataset"],
         seed=cfg["seed"], split=split,
         clip_length=None if full_trajectories else context + horizon,
-        stride=None if full_trajectories else cfg.get("clip_stride"),
+        stride=None if full_trajectories else cfg.get("clip_stride", 1),
         image_size=model_cfg["image_size"], target_file=target_file,
         target_fields=cfg.get("target_fields"),
         split_file=_path(cfg["split_file"]) if cfg.get("split_file") else None,
@@ -95,9 +118,11 @@ def _identity(cfg, dataset):
         "lr_schedule": list(cfg.get("lr_schedule", [])), "gamma": float(cfg.get("gamma", 0.5)),
         "lambda_pred": float(cfg.get("lambda_pred", 1.0)),
         "lambda_lyap": float(cfg.get("lambda_lyap", 0.0)),
-        "train_batch": int(cfg.get("train_batch", 4)),
+        "train_batch": int(cfg.get("train_batch", 8)),
         "gradient_clip": float(cfg.get("gradient_clip", 1.0)),
-        "clip_stride": cfg.get("clip_stride"), "augmentation": cfg.get("augmentation", {}),
+        "clip_stride": cfg.get("clip_stride", 1), "augmentation": cfg.get("augmentation", {}),
+        "validation_sampling": "full_trajectories_sample_weighted",
+        "ranking_method": _ranking_method(cfg), "phase2_encoder": cfg.get("phase2_encoder", "frozen"),
         "selected_dim": cfg.get("selected_dim"), "target_fields": cfg.get("target_fields"),
         "target_file": cfg.get("target_file", "auto"),
         "foreground_mask_dir": cfg.get("foreground_mask_dir"),
@@ -115,7 +140,7 @@ def _checkpoint_guard(metadata, cfg, dataset, *, resume=False):
         raise ValueError(f"Checkpoint/configuration mismatch: {', '.join(mismatches)}")
     _, _, _, requested = _settings(cfg)
     for key, value in requested.items():
-        old = metadata["config"].get(key)
+        old = metadata["config"].get(key, "fixed_last_observed" if key == "forecast_skip_policy" else None)
         value = list(value) if isinstance(value, tuple) else value
         if old != value:
             raise ValueError(f"Checkpoint model setting differs: {key}: {old!r} != {value!r}")
@@ -157,7 +182,7 @@ def _epoch(model, loader, cfg, device, optimizer=None, augmentation=None):
     model.train(training)
     _, context, horizon, _ = _settings(cfg)
     totals = {key: 0.0 for key in ("loss", "rec_loss", "pred_loss", "lyap_loss")}
-    count = 0
+    counts = {key: 0 for key in ("rec_loss", "pred_loss", "lyap_loss")}
     with torch.set_grad_enabled(training):
         for batch in loader:
             frames = batch["frames"].to(device)
@@ -175,15 +200,19 @@ def _epoch(model, loader, cfg, device, optimizer=None, augmentation=None):
             if training:
                 optimizer.zero_grad(set_to_none=True)
                 result["loss"].backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg.get("gradient_clip", 1.0)))
+                torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg.get("gradient_clip", 1.0)), error_if_nonfinite=True)
                 optimizer.step()
-            batch_size = len(frames)
-            for key in totals:
-                totals[key] += float(result[key].detach()) * batch_size
-            count += batch_size
-    if not count:
+            reconstructed = result["target"].shape[0] * result["target"].shape[1]
+            forecasted = int(np.prod(result["prediction_states"].shape[:3]))
+            for key, count in (("rec_loss", reconstructed), ("pred_loss", forecasted), ("lyap_loss", forecasted)):
+                totals[key] += float(result[key].detach()) * count
+                counts[key] += count
+    if not counts["rec_loss"]:
         raise ValueError("No clips available")
-    return {key: value / count for key, value in totals.items()}
+    result = {key: totals[key] / counts[key] for key in counts}
+    result["loss"] = (result["rec_loss"] + float(cfg.get("lambda_pred", 1)) * result["pred_loss"]
+                      + float(cfg.get("lambda_lyap", 0)) * result["lyap_loss"])
+    return result
 
 
 def collect_latents(model, cfg, split, device, *, labels=False):
@@ -214,7 +243,7 @@ def collect_latents(model, cfg, split, device, *, labels=False):
     return result
 
 
-def _export(model, cfg, output_dir, device, probe=None):
+def _export(model, cfg, output_dir, device, probe=None, readout=None):
     metadata = {"context_frames": _settings(cfg)[1], "frame_offset": _settings(cfg)[1] - 1,
                 "selected_coordinate_order": model.selected_mask.nonzero().flatten().cpu().tolist(),
                 "splits": {}}
@@ -226,6 +255,8 @@ def _export(model, cfg, output_dir, device, probe=None):
         folder.mkdir(parents=True, exist_ok=True)
         for name in ("ids", "latent", "state"):
             np.save(folder / f"{name}.npy", values[name])
+        if readout is not None:
+            np.save(folder / "physical_readout.npy", predict_active_readout(values["state"], readout))
         info = {"rows": len(values["ids"]), "trajectories": len(np.unique(values["ids"][:, 0]))}
         if split in {"train", "test"}:
             for key in ("latent", "state"):
@@ -234,8 +265,13 @@ def _export(model, cfg, output_dir, device, probe=None):
                 except ValueError as error:
                     info[f"{key}_two_nn"] = {"estimate": None, "reason": str(error)}
         if with_targets:
-            info["probe_full"] = evaluate_probe(values["latent"], values["targets"], probe, selected=False)
-            info["probe_selected"] = evaluate_probe(values["latent"], values["targets"], probe, selected=True)
+            scores = {"probe_full": evaluate_probe(values["latent"], values["targets"], probe, selected=False),
+                      "probe_selected": evaluate_probe(values["latent"], values["targets"], probe, selected=True)}
+            if readout is None:
+                info.update(scores)
+            else:
+                info["initial_probe"] = scores
+                info["current_readout"] = evaluate_active_readout(values["state"], values["targets"], readout)
         metadata["splits"][split] = info
     _write_json(output_dir / "variables" / "metadata.json", metadata)
     return metadata
@@ -250,14 +286,16 @@ def run_probe(model, cfg, output_dir, device, checkpoint_path):
     train = collect_latents(model, cfg, "train", device, labels=True)
     val = collect_latents(model, cfg, "val", device, labels=True)
     artifact = fit_probe_ranking(train["latent"], train["targets"], val["latent"], val["targets"],
-                                 selected_dim=selected_dim, train_ids=train["ids"], val_ids=val["ids"])
+                                 selected_dim=selected_dim, train_ids=train["ids"], val_ids=val["ids"],
+                                 ranking_method=_ranking_method(cfg))
     dataset = make_dataset(cfg, "train")
     artifact["source"] = {"checkpoint_sha256": _sha256(checkpoint_path),
                           "dataset": cfg["dataset"], "seed": int(cfg["seed"]),
                           "context_frames": _settings(cfg)[1],
                           "split_file_sha256": _sha256(dataset.split_file),
                           "target_fields": cfg.get("target_fields"),
-                          "target_file": cfg.get("target_file", "auto")}
+                          "target_file": cfg.get("target_file", "auto"),
+                          "target_file_sha256": _target_sha256(cfg, dataset)}
     path = output_dir / "probe.json"
     save_probe_artifact(path, artifact)
     print(f"Saved train/validation-only probe selection to {path}")
@@ -270,21 +308,26 @@ def _verify_probe(artifact, checkpoint_path, cfg, dataset):
                 "seed": int(cfg["seed"]), "context_frames": _settings(cfg)[1],
                 "split_file_sha256": _sha256(dataset.split_file),
                 "target_fields": cfg.get("target_fields"),
-                "target_file": cfg.get("target_file", "auto")}
+                "target_file": cfg.get("target_file", "auto"),
+                "target_file_sha256": _target_sha256(cfg, dataset)}
     if artifact.get("source") != expected:
         raise ValueError("Probe artifact does not match this phase-one checkpoint, split, or context setting")
     if cfg.get("selected_dim") != artifact["selected_dim"]:
         raise ValueError("selected_dim must match the fitted probe artifact")
+    if artifact["ranking_method"] != _ranking_method(cfg):
+        raise ValueError("ranking_method must match the fitted probe artifact")
 
 
 def _validate_bound_probe(artifact, model, cfg, dataset):
-    """Bind a saved supervised artifact to the actual frozen coordinate system."""
+    """Bind initial selection and normalization to the actual coordinate system."""
     validate_probe_artifact(artifact)
-    if not bool(model.selection_enabled) or not bool(model.encoder_frozen):
-        raise ValueError("Phase two requires a selected coordinate system and a frozen encoder")
+    if (not bool(model.selection_enabled)
+            or bool(model.encoder_frozen) != (cfg.get("phase2_encoder", "frozen") == "frozen")):
+        raise ValueError("Phase two encoder mode differs from the selected model/configuration")
     if (artifact["latent_dim"] != model.latent_dim
             or artifact["selected_indices"] != model.selected_indices.cpu().tolist()
-            or artifact["selected_dim"] != cfg.get("selected_dim")):
+            or artifact["selected_dim"] != cfg.get("selected_dim")
+            or artifact["ranking_method"] != _ranking_method(cfg)):
         raise ValueError("Embedded probe selection does not match the model or configuration")
     for key, buffer in (("latent_center", model.center), ("latent_scale", model.scale)):
         expected = torch.as_tensor(artifact[key], dtype=buffer.dtype)
@@ -296,13 +339,113 @@ def _validate_bound_probe(artifact, model, cfg, dataset):
         raise ValueError("Embedded probe lacks a source checkpoint digest")
     expected = {"dataset": cfg["dataset"], "seed": int(cfg["seed"]),
                 "context_frames": _settings(cfg)[1], "split_file_sha256": _sha256(dataset.split_file),
-                "target_fields": cfg.get("target_fields"), "target_file": cfg.get("target_file", "auto")}
+                "target_fields": cfg.get("target_fields"), "target_file": cfg.get("target_file", "auto"),
+                "target_file_sha256": _target_sha256(cfg, dataset)}
     if any(source.get(key) != value for key, value in expected.items()):
         raise ValueError("Embedded probe provenance does not match this dataset, split, or target configuration")
     if (not artifact["split_provenance_checked"]
             or set(artifact["train_trajectory_ids"]) != set(dataset.splits["train"])
             or set(artifact["val_trajectory_ids"]) != set(dataset.splits["val"])):
         raise ValueError("Embedded probe train/validation trajectory IDs do not match the data split")
+
+
+def calibrate_readout(model, cfg, output_dir, device, checkpoint_path, probe, initial_statistics=None):
+    """Load a bound calibration or fit it from clean train/validation rows only."""
+    dataset = make_dataset(cfg, "train")
+    _validate_bound_probe(probe, model, cfg, dataset)
+    source = {"checkpoint_sha256": _sha256(checkpoint_path),
+              "phase1_checkpoint_sha256": probe["source"]["checkpoint_sha256"],
+              "initial_probe_sha256": hashlib.sha256(json.dumps(probe, sort_keys=True).encode()).hexdigest(),
+              "target_file_sha256": _target_sha256(cfg, dataset), "target_fields": cfg.get("target_fields"),
+              "split_file_sha256": _sha256(dataset.split_file), "dataset": cfg["dataset"], "seed": int(cfg["seed"]),
+              "data_root": str(dataset.data_root), "context_frames": _settings(cfg)[1],
+              "phase2_encoder": cfg.get("phase2_encoder", "frozen"),
+              "selected_indices": model.selected_indices.cpu().tolist(),
+              "initial_latent_center": model.center.cpu().tolist(), "initial_latent_scale": model.scale.cpu().tolist()}
+    destination = output_dir / "readouts" / f"{source['checkpoint_sha256']}.json"
+    if destination.is_file():
+        artifact = load_active_readout(destination)
+        if (artifact["source"] != source or artifact["selected_indices"] != source["selected_indices"]
+                or set(artifact["train_trajectory_ids"]) != set(dataset.splits["train"])
+                or set(artifact["val_trajectory_ids"]) != set(dataset.splits["val"])):
+            raise ValueError("Stored readout does not match the current checkpoint, targets, or split")
+    else:
+        train = collect_latents(model, cfg, "train", device, labels=True)
+        val = collect_latents(model, cfg, "val", device, labels=True)
+        artifact = fit_active_readout(train["state"], train["targets"], val["state"], val["targets"],
+            train_ids=train["ids"], val_ids=val["ids"], selected_indices=model.selected_indices.cpu().tolist(),
+            source=source, initial_train_statistics=initial_statistics)
+        artifact["initial_probe"] = {
+            "validation_encoded_full": evaluate_probe(val["latent"], val["targets"], probe),
+            "validation_encoded_selected": evaluate_probe(val["latent"], val["targets"], probe, selected=True)}
+        save_active_readout(destination, artifact)
+    save_active_readout(output_dir / "current_readout.json", artifact)
+    return artifact
+
+
+def forecast_report(model, cfg, split, device, *, readout, initial_probe):
+    """Score fixed-anchor forecasts using saved readouts, without refitting."""
+    context = _settings(cfg)[1]
+    horizons = {"common": int(cfg.get("forecast_report_horizon", 16)),
+                "long": int(cfg.get("forecast_report_long_horizon", 58))}
+    if min(horizons.values()) < 1:
+        raise ValueError("Forecast report horizons must be positive")
+    anchors = cfg.get("forecast_report_anchors", [0, 20, 40])
+    totals = {key: {"pixel_squared_error": 0., "persistence_squared_error": 0.,
+                   "predicted_variation": 0., "target_variation": 0., "pixels": 0,
+                   "physical_squared_error": np.zeros(readout["target_dim"]),
+                   "initial_physical_squared_error": np.zeros(readout["target_dim"]),
+                   "frames": 0, "anchors": 0, "horizon_counts": {}} for key in horizons}
+    dataset = make_dataset(cfg, split, full_trajectories=True, labels=True)
+    data_loader = DataLoader(dataset, batch_size=1, shuffle=False, num_workers=int(cfg.get("num_workers", 0)))
+    model.eval()
+    with torch.no_grad():
+        for batch in data_loader:
+            frames = batch["frames"].to(device)
+            for name, horizon in horizons.items():
+                for start in anchors if name == "common" else [0]:
+                    if type(start) is not int or start < 0:
+                        raise ValueError("Forecast anchors must be nonnegative integer offsets")
+                    actual = horizon if name == "common" else min(horizon, frames.shape[1] - context)
+                    if actual < 1 or start + context + actual > frames.shape[1]:
+                        continue
+                    observed = frames[:, start:start + context]
+                    predicted, states = model.forecast(observed, actual)
+                    target = frames[:, start + context:start + context + actual]
+                    physical = batch["targets"][:, start + context:start + context + actual].flatten(0, 1).numpy()
+                    current = predict_active_readout(states.flatten(0, 1).cpu().numpy(), readout)
+                    original = predict_probe(model.lift_state(states).flatten(0, 1).cpu().numpy(), initial_probe, selected=True)
+                    total = totals[name]
+                    total["pixel_squared_error"] += float((predicted - target).square().sum())
+                    total["persistence_squared_error"] += float((observed[:, -1:] - target).square().sum())
+                    total["predicted_variation"] += float((predicted - predicted.mean(1, keepdim=True)).square().sum())
+                    total["target_variation"] += float((target - target.mean(1, keepdim=True)).square().sum())
+                    total["physical_squared_error"] += np.square(current - physical).sum(axis=0)
+                    total["initial_physical_squared_error"] += np.square(original - physical).sum(axis=0)
+                    total["pixels"] += target.numel()
+                    total["frames"] += len(physical)
+                    total["anchors"] += 1
+                    total["horizon_counts"][str(actual)] = total["horizon_counts"].get(str(actual), 0) + 1
+    report = {"split": split, "context_frames": context, "requested_horizons": horizons,
+              "anchors": anchors, "readout_checkpoint_sha256": readout["source"]["checkpoint_sha256"],
+              "trajectory_ids": list(dataset.trajectory_ids), "denominator_floor": 1e-8}
+    for name, total in totals.items():
+        if not total["pixels"]:
+            report[name] = {"available": False, "reason": "No trajectory accommodates this fixed horizon"}
+            continue
+        mse = total["physical_squared_error"] / total["frames"]
+        initial_mse = total["initial_physical_squared_error"] / total["frames"]
+        report[name] = {"available": True, "pixel_mse": total["pixel_squared_error"] / total["pixels"],
+            "persistence_pixel_mse": total["persistence_squared_error"] / total["pixels"],
+            "mse_over_persistence": total["pixel_squared_error"] / max(total["persistence_squared_error"], 1e-8 * total["pixels"]),
+            "predicted_temporal_variance": total["predicted_variation"] / total["pixels"],
+            "target_temporal_variance": total["target_variation"] / total["pixels"],
+            "physical_mse_per_target": mse.tolist(),
+            "train_standardized_physical_mse_per_target": (mse / np.square(readout["target_scale"])).tolist(),
+            "initial_probe": {"physical_mse_per_target": initial_mse.tolist(),
+                              "train_standardized_physical_mse_per_target": (initial_mse / np.square(initial_probe["target_scale"])).tolist()},
+            "forecast_frames": total["frames"], "forecast_anchors": total["anchors"], "horizon_counts": total["horizon_counts"]}
+    return report
 
 
 def run_nuisance_validation(model, cfg, output_dir, device, checkpoint_path=None):
@@ -329,8 +472,9 @@ def run_nuisance_validation(model, cfg, output_dir, device, checkpoint_path=None
 def _train(cfg, args, output_dir, device):
     from .checkpoints import load_checkpoint, save_checkpoint
     phase, _, _, model_cfg = _settings(cfg)
-    train_data, val_data = make_dataset(cfg, "train"), make_dataset(cfg, "val")
+    train_data, val_data = make_dataset(cfg, "train"), make_dataset(cfg, "val", full_trajectories=True)
     probe = None
+    initial_statistics = None
     resume_path = args.resume or cfg.get("resume")
     if resume_path:
         resume_path = output_dir / "checkpoints" / "last.pt" if resume_path == "auto" else _path(resume_path)
@@ -341,6 +485,7 @@ def _train(cfg, args, output_dir, device):
         if metadata.get("training_state") is None:
             raise ValueError("This checkpoint has no optimizer/RNG state; it cannot resume training")
         probe = metadata.get("extra_metadata", {}).get("probe_artifact")
+        initial_statistics = metadata.get("extra_metadata", {}).get("initial_train_state_statistics")
         if phase == 2 and probe is None:
             raise ValueError("Phase-two resume checkpoint is missing its probe artifact")
     else:
@@ -357,7 +502,7 @@ def _train(cfg, args, output_dir, device):
             probe = load_probe_artifact(_path(probe_path))
             _verify_probe(probe, source_path, cfg, train_data)
             model.configure_selection(probe["selected_indices"], probe["latent_center"],
-                                      probe["latent_scale"], freeze_encoder=True)
+                                      probe["latent_scale"], freeze_encoder=cfg.get("phase2_encoder", "frozen") == "frozen")
         else:
             if float(cfg.get("lambda_lyap", 0.0)) != 0.0:
                 raise ValueError("Lyapunov refinement belongs to phase two; phase one lambda_lyap must be zero")
@@ -365,6 +510,8 @@ def _train(cfg, args, output_dir, device):
     model.to(device)
     if phase == 2:
         _validate_bound_probe(probe, model, cfg, train_data)
+        if not resume_path:
+            initial_statistics = active_state_statistics(collect_latents(model, cfg, "train", device)["state"])
     optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
                                  lr=float(cfg.get("lr", 0.001)), weight_decay=float(cfg.get("weight_decay", 0.0)))
     scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, cfg.get("lr_schedule", []), gamma=float(cfg.get("gamma", 0.5)))
@@ -384,15 +531,16 @@ def _train(cfg, args, output_dir, device):
     if epochs <= start_epoch:
         raise ValueError(f"epochs={epochs} leaves no epochs after completed epoch {start_epoch - 1}")
     workers = int(cfg.get("num_workers", 0))
-    train_loader = DataLoader(train_data, batch_size=int(cfg.get("train_batch", 4)), shuffle=True, num_workers=workers)
-    val_loader = DataLoader(val_data, batch_size=int(cfg.get("val_batch", 4)), shuffle=False, num_workers=workers)
+    train_loader = DataLoader(train_data, batch_size=int(cfg.get("train_batch", 8)), shuffle=True, num_workers=workers)
+    val_loader = DataLoader(val_data, batch_size=1, shuffle=False, num_workers=workers)
     augmentation_cfg = cfg.get("augmentation", {})
     augmentation = ClipAugmentations(**augmentation_cfg).to(device)
     if augmentation.config["background_probability"] and train_data.foreground_mask_root is None:
         raise ValueError("Background replacement requires foreground_mask_dir with explicit per-frame masks")
     output_dir.mkdir(parents=True, exist_ok=True)
     _write_json(output_dir / "run_config.json", cfg)
-    extra = {"run_identity": _identity(cfg, train_data), "probe_artifact": probe}
+    extra = {"run_identity": _identity(cfg, train_data), "probe_artifact": probe,
+             "initial_train_state_statistics": initial_statistics}
     for epoch in range(start_epoch, epochs):
         train_metrics = _epoch(model, train_loader, cfg, device, optimizer=optimizer, augmentation=augmentation)
         val_metrics = _epoch(model, val_loader, cfg, device)
@@ -410,9 +558,15 @@ def _train(cfg, args, output_dir, device):
             save_checkpoint(output_dir / "checkpoints" / "best.pt", model, phase=phase,
                             extra_metadata=extra, training_state=training)
         print(json.dumps(record), flush=True)
-    best = load_checkpoint(output_dir / "checkpoints" / "best.pt", expected_phase=phase).to(device)
+    best_path = output_dir / "checkpoints" / "best.pt"
+    best = load_checkpoint(best_path, expected_phase=phase).to(device)
+    readout = None
+    if phase == 2:
+        readout = calibrate_readout(best, cfg, output_dir, device, best_path, probe, initial_statistics)
+        _write_json(output_dir / "validation_forecasts.json", forecast_report(
+            best, cfg, "val", device, readout=readout, initial_probe=probe))
     if cfg.get("export_after_train", True):
-        _export(best, cfg, output_dir, device, probe=probe)
+        _export(best, cfg, output_dir, device, probe=probe, readout=readout)
 
 
 def main(argv=None):
@@ -478,10 +632,17 @@ def main(argv=None):
         if probe_path and phase == 1:
             probe = load_probe_artifact(_path(probe_path))
             _verify_probe(probe, checkpoint, cfg, make_dataset(cfg, "train"))
-        metrics = _epoch(model, DataLoader(make_dataset(cfg, "test"), batch_size=int(cfg.get("test_batch", 4)),
+        readout = None
+        if phase == 2:
+            readout = calibrate_readout(model, cfg, output_dir, device, checkpoint, probe,
+                metadata["extra_metadata"].get("initial_train_state_statistics"))
+        metrics = _epoch(model, DataLoader(make_dataset(cfg, "test", full_trajectories=True), batch_size=1,
                                          shuffle=False, num_workers=int(cfg.get("num_workers", 0))), cfg, device)
         _write_json(output_dir / "test_metrics.json", metrics)
-        _export(model, cfg, output_dir, device, probe=probe)
+        _export(model, cfg, output_dir, device, probe=probe, readout=readout)
+        if readout is not None:
+            _write_json(output_dir / "test_forecasts.json", forecast_report(
+                model, cfg, "test", device, readout=readout, initial_probe=probe))
         print(json.dumps(metrics, indent=2))
 
 

@@ -1,11 +1,11 @@
-lr: 0.001
+lr: 0.0003
 seed: 1
 if_cuda: true
 gamma: 0.5
 log_dir: ../logs
-train_batch: 4
-val_batch: 4
-test_batch: 4
+train_batch: 8
+val_batch: 1
+test_batch: 1
 num_workers: 4
 model_name: vit-tide-2
 data_filepath: ../data
@@ -18,19 +18,18 @@ latent_dim: 64
 depth: 6
 heads: 8
 max_frames: 16
-context_frames: 16
-prediction_horizon: 4
-clip_stride: 20
+context_frames: 2
+prediction_horizon: 8
+clip_stride: 1
 window_batch_size: 16
 dropout: 0.0
 lambda_pred: 1.0
-lambda_lyap: 0.1
+lambda_lyap: 30.0
 lr_schedule:
 - 20
 - 50
 - 100
 - 300
-- 600
 weight_decay: 0.0
 gradient_clip: 1.0
 epochs: 1000
@@ -48,3 +47,6 @@ augmentation:
   background_probability: 0.0
 phase1_checkpoint: ../logs/spring_mass_vit-tide_1/checkpoints/best.pt
 probe_artifact: ../logs/spring_mass_vit-tide_1/probe.json
+ranking_method: greedy_forward
+forecast_skip_policy: fixed_last_observed
+phase2_encoder: frozen

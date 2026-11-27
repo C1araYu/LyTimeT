@@ -20,8 +20,9 @@ original model names.
 - Supervised probing: training data fit affine probes and normalization;
   validation scores rank latent coordinates. `selected_dim` is an explicit
   state-dimension prior. Test data never select coordinates or fit probes.
-- `vit-tide-2`: the encoder is frozen, selected coordinates are standardized with
-  training statistics, and the decoder/transition are refined with reconstruction,
+- `vit-tide-2`: `phase2_encoder` explicitly selects a frozen or jointly finetuned
+  encoder. Selected coordinates and their initial training normalization remain
+  fixed, and the decoder/transition are refined with reconstruction,
   K-step prediction, and a Lyapunov energy-increase penalty. Inactive coordinates
   are fixed to training means at every transition.
 - Paired nuisance validation compares aligned clean/perturbed state trajectories
@@ -92,20 +93,36 @@ are checked. Use `--resume` after increasing `epochs` to continue a saved run.
 Optimizer, scheduler, and RNG state are restored. Fresh runs refuse to overwrite
 nonempty output directories; use `--output-dir` for another destination.
 
-The examples use 16 observed frames and a four-frame prediction horizon. These
-are explicit implementation choices. A benchmark comparison must hold the
+The examples use two observed frames, an eight-frame prediction horizon, batch
+size eight, stride one, and the full 1000-epoch schedule. A bounded train/validation
+screen followed by three-seed confirmation selected a frozen encoder and
+`lambda_lyap: 30.0`; these choices passed the common-horizon motion checks.
+Long-horizon physical prediction remains poor on some seeds, so this selection
+does not establish stability or published-paper accuracy.
+These are explicit implementation choices. A benchmark comparison must hold the
 observed-frame budget fixed across methods. State exports are aligned to the
 last observed frame; the initial `context_frames - 1` frames have no complete
 context and are not exported.
+
+The tested compact model has 882,051 parameters and a positional capacity of
+16 frames, while each state observes two frames. This differs from the paper's
+approximately 102M-parameter model in Table 3 and its reported T=16 setting.
+The two-frame context, fixed `W=I`, and chosen state-dimension priors are explicit
+implementation choices. No original experimental source code was recovered.
 
 ## Outputs and validation
 
 Each run writes versioned `checkpoints/{best,last}.pt`, training history, and
 `variables/{train,val,test}/{ids,latent,state}.npy`. Checkpoint selection uses
-validation loss. TwoNN intrinsic dimension is measured separately on train and
+full-trajectory validation loss, aggregated by sample counts. TwoNN intrinsic dimension is measured separately on train and
 test state clouds, without fitting a scaler to test data. TwoNN does not silently
 set the requested selected-state dimensionality. Held-out linear-probe AMSE/R²
-is reported when a fitted artifact is available. The current runner does not
+is reported when a fitted artifact is available. Phase two calibrates a current
+affine readout from training active states without reranking or renormalizing;
+test reports separate its scores from the initial phase-one probe. The readout
+is bound to checkpoint/data hashes and records state-scale and conditioning
+diagnostics. Fixed-anchor forecast reports include both readouts, pixel errors,
+persistence baselines, and temporal variance. The current runner does not
 claim to reproduce the paper's MI tables, Lite speedups, or ablation results.
 
 `--mode validate` writes paired state arrays, trajectory overlays, and normalized
