@@ -20,8 +20,8 @@ original model names.
 - Supervised probing: training data fit affine probes and normalization;
   validation scores rank latent coordinates. `selected_dim` is an explicit
   state-dimension prior. Test data never select coordinates or fit probes.
-- `vit-tide-2`: `phase2_encoder` explicitly selects a frozen or jointly finetuned
-  encoder. Selected coordinates and their initial training normalization remain
+- `vit-tide-2`: the selected configuration freezes the encoder
+  (`phase2_encoder: frozen`); joint finetuning is an explicit alternative. Selected coordinates and their initial training normalization remain
   fixed, and the decoder/transition are refined with reconstruction,
   K-step prediction, and a Lyapunov energy-increase penalty. Inactive coordinates
   are fixed to training means at every transition.
@@ -31,8 +31,8 @@ original model names.
   prove disentanglement or establish unique physical coordinates.
 
 The implementation uses fixed `W=I` in standardized coordinates for the Lyapunov
-penalty. Ranking rules, context lengths, augmentation strengths, loss weights,
-and other choices omitted by the paper are documented in the
+penalty. The selected ranking rule, context length, augmentation strengths, loss weights,
+and architecture are documented in the
 [technical guide](lytime_paper/README.md). The penalty is not a guarantee that a
 physical system contracts globally.
 

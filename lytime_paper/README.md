@@ -16,8 +16,8 @@ selected indices and initial training mean/scale fixed throughout refinement.
 
 ## Fixed configuration for the current campaign
 
-The architecture and training configuration are selected and fixed for this
-campaign; no implementation choice is awaiting a tuning decision. Both repositories
+The architecture and training configuration are fixed for this campaign.
+Both repositories
 use patch-token temporal/spatial attention (six blocks, eight heads, width 64,
 16-pixel patches), a 64-dimensional deterministic latent, a residual transition,
 and a deconvolution decoder with fixed-last-observed forecast skips. Observed
@@ -139,8 +139,7 @@ that out.
 
 ## Documented implementation choices
 
-The paper does not supply every architecture or training detail. The example
-configuration uses C=2, K=8, a 64-dimensional latent, six attention blocks,
+The selected configuration uses C=2, K=8, a 64-dimensional latent, six attention blocks,
 eight heads, 16-pixel patches, batch size eight, stride one, gradient clipping
 at norm one, and AdamW with zero weight decay. Phase-one learning rate is .001
 with decay epochs 20,50,100,300,600; phase two uses .0003 and 20,50,100,300.
@@ -153,7 +152,7 @@ differs from the reported T=16 setting. All are configurable; they are not
 evidence of the original experiment settings or a reproduction of that model.
 
 `ranking_method: max_positive` uses the maximum positive validation R² of
-per-coordinate, per-target affine probes. `greedy_forward`, used by the examples,
+per-coordinate, per-target affine probes. `greedy_forward`, selected for the current campaign,
 adds coordinates by multivariate mean validation R² with all coefficients fitted
 on training rows. Ties follow coordinate index. A fitted artifact records
 the full ranking separately in `ranked_indices`. Selected-coordinate artifacts
@@ -163,13 +162,12 @@ are standardized using training statistics.
 
 The Lyapunov term uses fixed `W=I` in this standardized coordinate system,
 penalizing increases of squared state norm. The bounded comparison selected
-`phase2_encoder: frozen` and `lambda_lyap: 30.0`. These are engineering choices
-supported by the measured screening budget, not recovered publication settings. This
-choice avoids a freely trainable W collapsing to zero; it is a soft penalty, not
+`phase2_encoder: frozen` and `lambda_lyap: 30.0`; both are fixed in the current
+configuration. Fixed W=I avoids a freely trainable W collapsing to zero; it is a soft penalty, not
 a guarantee of global contraction or a claim that every physical system is
 contractive. TwoNN uses the direct maximum-likelihood distance-ratio estimator;
 it does not set `selected_dim` automatically. `forecast_skip_policy` accepts
-`fixed_last_observed` (the example default) or `none`; reconstruction retains
+`fixed_last_observed` (the selected default) or `none`; reconstruction retains
 its encoder patch skips in either case.
 
 The separate bounded selection harness uses common 16-frame pixel MSE to choose
@@ -208,8 +206,8 @@ encoded physical information despite recalibrating their readouts. These
 observations justify the chosen admissible finalist within this budget, not a
 global optimum. The full 1000-epoch campaign must measure actual performance;
 longer training is not a guarantee that these shortcomings disappear. Fixed
-`W=I`, the two-dimensional prior, the compact architecture, and C=2 remain
-implementation assumptions, and no original experimental code was recovered.
+`W=I`, the two-dimensional spring-mass prior, the compact architecture, and C=2
+are fixed configuration choices. No original experimental code was recovered.
 
 Clip-consistent brightness, texture, and occlusion augmentation is configured
 explicitly. Background replacement requires `foreground_mask_dir` containing
@@ -233,7 +231,8 @@ Normalization uses phase-two training statistics from the checkpoint, or fresh
 training-only encoder statistics for phase one. Neither test labels nor test
 normalization fits are used. Reports include every evaluated trajectory ID,
 random seed, augmentation parameters, selected-coordinate order, and checkpoint
-digest. Defaults are engineering choices, not settings recovered from the paper.
+digest. Perturbation defaults are defined by the implementation and recorded in
+each report.
 The optional `nuisance_validation` configuration accepts `seed`,
 `max_trajectories`, `plot_trajectories`, and a `conditions` mapping from a safe
 condition name to `ClipAugmentations` parameters. Identity/no-op conditions are
@@ -268,8 +267,8 @@ python regress.py -config configs/spring_mass/trial1/vit_tide_2.yaml -mode test 
 
 Regression is a separately fitted downstream dynamics evaluation. It does not
 replace the model's own residual transition or its native forecast evaluation.
-The full production queue is launched; at configuration finalization, six Phase 1
-runs are active. Phase 2, regression, and final summaries remain pending.
+The production queue executes Phase 1, Phase 2, regression, and summaries in
+dependency order. Execution status is tracked separately from this method guide.
 
 Synthetic validation (no production training):
 
