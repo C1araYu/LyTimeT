@@ -14,6 +14,33 @@ with reconstruction, prediction, and Lyapunov losses. `phase2_encoder: frozen`
 keeps the encoder fixed; `finetune` jointly updates it. Both modes keep the
 selected indices and initial training mean/scale fixed throughout refinement.
 
+## Fixed configuration for the current campaign
+
+The architecture and training configuration are selected and fixed for this
+campaign; no implementation choice is awaiting a tuning decision. Both repositories
+use patch-token temporal/spatial attention (six blocks, eight heads, width 64,
+16-pixel patches), a 64-dimensional deterministic latent, a residual transition,
+and a deconvolution decoder with fixed-last-observed forecast skips. Observed
+context is C=2 and recursive prediction horizon is K=8. The model has 882,051
+parameters with max_frames=16 positional capacity.
+
+Phase two uses greedy-forward supervised coordinate selection, a frozen encoder,
+fixed training normalization, W=I, and Lyapunov weight 30. Learning rates are
+0.001/0.0003 for phases one/two; batch size is eight and both phases run 1000
+epochs. Dataset-specific retained dimensions remain explicit physical-state
+priors. Entry-point defaults now use greedy-forward ranking and phase-two weight
+30; the benchmark wrapper also defaults to K=8. Explicit alternative settings
+remain available for controlled comparisons.
+
+The decision uses the completed spring-mass three-seed screen reported below:
+weight 30 passed the motion and encoded-information checks for all three seeds;
+weight 100 failed the motion floor on seed 4, and tested encoder-finetuning
+variants degraded physical information. This fixes the current configuration,
+not a claim of optimality on every dataset or recovery of the publication's
+original settings. Long-horizon physical errors and the documented differences
+from the paper remain limitations. The running campaign already specifies these
+values explicitly and continues on its immutable source snapshot.
+
 ## Data and time alignment
 
 `data_filepath` contains `dataset/trajectory_id/frame_id.png` and the split JSON
@@ -110,7 +137,7 @@ condition numbers. Joint finetuning can contract latent scale and compensate
 in the decoder/readout; good pixel error or calibrated R² alone does not rule
 that out.
 
-## Explicit implementation choices
+## Documented implementation choices
 
 The paper does not supply every architecture or training detail. The example
 configuration uses C=2, K=8, a 64-dimensional latent, six attention blocks,
@@ -241,7 +268,8 @@ python regress.py -config configs/spring_mass/trial1/vit_tide_2.yaml -mode test 
 
 Regression is a separately fitted downstream dynamics evaluation. It does not
 replace the model's own residual transition or its native forecast evaluation.
-These commands have not been run on production data as part of implementation.
+The full production queue is launched; at configuration finalization, six Phase 1
+runs are active. Phase 2, regression, and final summaries remain pending.
 
 Synthetic validation (no production training):
 

@@ -69,10 +69,15 @@ def _settings(cfg):
     return (1 if name == "vit-tide" else 2), context, horizon, model_cfg
 
 
+def _lyapunov_weight(cfg):
+    default = 30.0 if cfg.get("model_name") == "vit-tide-2" else 0.0
+    return float(cfg.get("lambda_lyap", default))
+
+
 def _ranking_method(cfg):
     methods = {"max_positive": RANKING_METHOD, "univariate": RANKING_METHOD, RANKING_METHOD: RANKING_METHOD,
                "greedy_forward": GREEDY_RANKING_METHOD, GREEDY_RANKING_METHOD: GREEDY_RANKING_METHOD}
-    name = cfg.get("ranking_method", "max_positive")
+    name = cfg.get("ranking_method", "greedy_forward")
     if name not in methods:
         raise ValueError("ranking_method must be max_positive or greedy_forward")
     return methods[name]
@@ -117,7 +122,7 @@ def _identity(cfg, dataset):
         "lr": float(cfg.get("lr", 0.001)), "weight_decay": float(cfg.get("weight_decay", 0.0)),
         "lr_schedule": list(cfg.get("lr_schedule", [])), "gamma": float(cfg.get("gamma", 0.5)),
         "lambda_pred": float(cfg.get("lambda_pred", 1.0)),
-        "lambda_lyap": float(cfg.get("lambda_lyap", 0.0)),
+        "lambda_lyap": _lyapunov_weight(cfg),
         "train_batch": int(cfg.get("train_batch", 8)),
         "gradient_clip": float(cfg.get("gradient_clip", 1.0)),
         "clip_stride": cfg.get("clip_stride", 1), "augmentation": cfg.get("augmentation", {}),
@@ -193,7 +198,7 @@ def _epoch(model, loader, cfg, device, optimizer=None, augmentation=None):
                 frames = augmentation(frames, foreground_mask=foreground_mask)
             result = model.compute_losses(frames, prediction_horizon=horizon,
                                           lambda_pred=float(cfg.get("lambda_pred", 1.0)),
-                                          lambda_lyap=float(cfg.get("lambda_lyap", 0.0)),
+                                          lambda_lyap=_lyapunov_weight(cfg),
                                           context_frames=context)
             if not bool(torch.isfinite(result["loss"])):
                 raise FloatingPointError("Non-finite training/evaluation loss")
@@ -211,7 +216,7 @@ def _epoch(model, loader, cfg, device, optimizer=None, augmentation=None):
         raise ValueError("No clips available")
     result = {key: totals[key] / counts[key] for key in counts}
     result["loss"] = (result["rec_loss"] + float(cfg.get("lambda_pred", 1)) * result["pred_loss"]
-                      + float(cfg.get("lambda_lyap", 0)) * result["lyap_loss"])
+                      + _lyapunov_weight(cfg) * result["lyap_loss"])
     return result
 
 
@@ -504,7 +509,7 @@ def _train(cfg, args, output_dir, device):
             model.configure_selection(probe["selected_indices"], probe["latent_center"],
                                       probe["latent_scale"], freeze_encoder=cfg.get("phase2_encoder", "frozen") == "frozen")
         else:
-            if float(cfg.get("lambda_lyap", 0.0)) != 0.0:
+            if _lyapunov_weight(cfg) != 0.0:
                 raise ValueError("Lyapunov refinement belongs to phase two; phase one lambda_lyap must be zero")
             model = LyTimeT(**model_cfg)
     model.to(device)
