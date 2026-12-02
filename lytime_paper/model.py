@@ -109,7 +109,8 @@ class LyTimeT(nn.Module):
                  depth=6, heads=8, max_frames=None, dropout=0.0,
                  in_channels=3, embed_dim=None, mlp_ratio=4,
                  transition_hidden_dim=None, transition_depth=2,
-                 decoder_channels=None, forecast_skip_policy="fixed_last_observed"):
+                 decoder_channels=None, forecast_skip_policy="fixed_last_observed",
+                 lyapunov_matrix="fixed_identity", activation_checkpointing=False):
         super().__init__()
         image_size = tuple(int(v) for v in image_size)
         token_dim = latent_dim if embed_dim is None else int(embed_dim)
@@ -128,6 +129,12 @@ class LyTimeT(nn.Module):
         if forecast_skip_policy not in ("fixed_last_observed", "none"):
             raise ValueError("forecast_skip_policy must be fixed_last_observed or none")
         self.forecast_skip_policy = forecast_skip_policy
+        self.activation_checkpointing = bool(activation_checkpointing)
+        if lyapunov_matrix not in ("fixed_identity", "learned"):
+            raise ValueError("lyapunov_matrix must be fixed_identity or learned")
+        self.lyapunov_matrix = lyapunov_matrix
+        if lyapunov_matrix == "learned":
+            self.lyapunov_weight = nn.Parameter(torch.eye(latent_dim))
         self.config = dict(image_size=list(image_size), patch_size=int(patch_size),
                            latent_dim=int(latent_dim), depth=int(depth), heads=int(heads),
                            max_frames=capacity, dropout=float(dropout), in_channels=int(in_channels),
@@ -137,6 +144,10 @@ class LyTimeT(nn.Module):
         # Preserve the existing checkpoint configuration exactly for the default.
         if forecast_skip_policy != "fixed_last_observed":
             self.config["forecast_skip_policy"] = forecast_skip_policy
+        if lyapunov_matrix != "fixed_identity":
+            self.config["lyapunov_matrix"] = lyapunov_matrix
+        if self.activation_checkpointing:
+            self.config["activation_checkpointing"] = True
         self.image_size, self.latent_dim = image_size, int(latent_dim)
         self.max_frames, self.in_channels = capacity, int(in_channels)
         self.grid_size = tuple(v // patch_size for v in image_size)
@@ -170,7 +181,7 @@ class LyTimeT(nn.Module):
     def get_method(self):
         return {"phase": self.phase,
                 "time_unit": "one raw frame", "forecast_skip_policy": self.forecast_skip_policy,
-                "selection_lift": "inactive training means", "lyapunov_W": "fixed_identity",
+                "selection_lift": "inactive training means", "lyapunov_W": self.lyapunov_matrix,
                 "encoder_frozen": bool(self.encoder_frozen)}
 
     def _encoder_modules(self):
@@ -249,7 +260,11 @@ class LyTimeT(nn.Module):
         tokens = skip.flatten(-2).transpose(-1, -2)
         tokens = tokens + self.spatial_position + self.temporal_position[:, :time]
         for block in self.blocks:
-            tokens = block(tokens)
+            if self.activation_checkpointing and self.training and torch.is_grad_enabled():
+                from torch.utils.checkpoint import checkpoint
+                tokens = checkpoint(block, tokens, use_reentrant=False)
+            else:
+                tokens = block(tokens)
         states = self.state_projection(self.encoder_norm(tokens).mean(dim=2))
         return states, skip
 
@@ -310,14 +325,26 @@ class LyTimeT(nn.Module):
                     state.new_empty(state.shape[0], 0, int(self.selected_mask.sum())))
         return torch.stack(images, dim=1), torch.stack(active, dim=1)
 
+    def lyapunov_energy(self, active):
+        """Quadratic energy on selected coordinates, with identity initialization.
+
+        Learned W is unconstrained as in the supplementary thesis. Its scale
+        must be reported alongside the penalty: W=0 is a degenerate optimum.
+        Selecting a principal submatrix preserves checkpoint shapes across phases.
+        """
+        if self.lyapunov_matrix == "learned":
+            indices = self.selected_indices
+            weight = self.lyapunov_weight[indices][:, indices]
+            active = F.linear(active, weight)
+        return active.square().sum(-1)
+
     def compute_losses(self, frames, prediction_horizon, lambda_pred=1.0, lambda_lyap=0.0,
-                       context_frames=None):
+                       context_frames=None, window_batch_size=32):
         """Recursively forecast K frames from every anchor with K valid targets.
 
         Pixel squared errors are summed over C,H,W and averaged uniformly over
         batch/time (and prediction anchors/horizon). The Lyapunov penalty uses
-        standardized selected coordinates and fixed W=I, avoiding a trainable
-        W that could satisfy the penalty by collapsing to zero.
+        standardized selected coordinates and the configured quadratic matrix.
         """
         horizon = int(prediction_horizon)
         if horizon != prediction_horizon or horizon < 1 or frames.shape[1] <= horizon:
@@ -328,7 +355,7 @@ class LyTimeT(nn.Module):
             latent, skip = self.encode_clip(frames)
             target_frames = frames
         else:
-            latent, skip = self.encode_windows(frames, context_frames)
+            latent, skip = self.encode_windows(frames, context_frames, window_batch_size=window_batch_size)
             target_frames = frames[:, int(context_frames) - 1:]
         if target_frames.shape[1] <= horizon:
             raise ValueError("Clip must contain context_frames + prediction_horizon frames")
@@ -347,7 +374,7 @@ class LyTimeT(nn.Module):
             predicted = self.decode_state(state, context)
             target = target_frames[:, step:step + anchors]
             pred_terms.append((predicted - target).square().sum(dim=(-3, -2, -1)).mean())
-            lyap_terms.append(F.relu(active.square().sum(-1) - previous.square().sum(-1)).mean())
+            lyap_terms.append(F.relu(self.lyapunov_energy(active) - self.lyapunov_energy(previous)).mean())
             predictions.append(predicted)
             prediction_states.append(active)
         pred_loss, lyap_loss = torch.stack(pred_terms).mean(), torch.stack(lyap_terms).mean()

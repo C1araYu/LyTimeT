@@ -131,7 +131,8 @@ class SelectionProtocolTests(unittest.TestCase):
                        "probe_rank_diagnostics": True,
                        "long_horizon": 4, "anchors": [0, 3],
                        "model_config": {"image_size": [8, 8], "patch_size": 2, "latent_dim": 4,
-                                        "depth": 1, "heads": 2, "max_frames": 2, "decoder_channels": 4}}
+                                        "depth": 1, "heads": 2, "max_frames": 2, "decoder_channels": 4,
+                                        "lyapunov_matrix": "learned"}}
                 with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(
                         harness, "collect_probe_rows", wraps=harness.collect_probe_rows) as collect:
                     report = harness.run_candidate(cfg)
@@ -140,6 +141,7 @@ class SelectionProtocolTests(unittest.TestCase):
                 self.assertFalse(report["test_dataset_opened"])
                 records = [json.loads(line) for line in (root / "phase1" / "progress.jsonl").read_text().splitlines()]
                 self.assertEqual([record["step"] for record in records], [0, 1, 2])
+                self.assertEqual(records[0]["lyapunov_matrix"]["identity_relative_norm"], 1.0)
                 self.assertEqual(set(report["probe_rank_diagnostics"]["rankings"]), {"max_positive", "greedy_forward"})
                 for step in (0, 1, 2):
                     self.assertTrue((root / "phase1" / "checkpoints" / f"step_{step}.pt").is_file())
@@ -150,6 +152,22 @@ class SelectionProtocolTests(unittest.TestCase):
                 self.assertEqual(report["best_validation"]["primary"], min(record["validation"]["primary"] for record in records))
                 with self.assertRaises(FileExistsError):
                     harness.run_candidate(cfg)
+                # One effective batch of four must match two microbatches of
+                # two when augmentation/dropout do not consume random draws.
+                deterministic = dict(cfg, steps=1, batch_size=4, lr=1e-4,
+                    probe_rank_diagnostics=False, run_dir=str(root/'batch_four'),
+                    augmentation=dict(brightness=0.,texture=0.,occlusion_probability=0.,
+                                      occlusion_fraction=0.,background_probability=0.))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    plain = harness.run_candidate(deterministic)
+                    accumulated = harness.run_candidate(dict(deterministic,batch_size=2,
+                        gradient_accumulation=2,run_dir=str(root/'accumulated')))
+                self.assertEqual(plain['training_clip_presentations'],4)
+                self.assertEqual(accumulated['training_clip_presentations'],4)
+                a=harness.load_checkpoint(root/'batch_four'/'final.pt').state_dict()
+                b=harness.load_checkpoint(root/'accumulated'/'final.pt').state_dict()
+                for key in a:
+                    torch.testing.assert_close(a[key],b[key],atol=2e-5,rtol=1e-5)
                 stage_two = dict(cfg, phase=2, run_dir=str(root / "phase2_zero"), steps=1,
                                  phase1_checkpoint=str(root / "phase1" / "best.pt"), lambda_lyap=0.0)
                 with contextlib.redirect_stdout(io.StringIO()):

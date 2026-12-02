@@ -22,8 +22,10 @@ from lytime_paper.augmentations import ClipAugmentations
 from lytime_paper.checkpoints import load_checkpoint, save_checkpoint
 from lytime_paper.data import FrameClipDataset
 from lytime_paper.model import LyTimeT
+from lytime_paper.metrics import gaussian_kde_mutual_information
+from lytime_paper.intrinsic_dimension import two_nn
 from lytime_paper.probing import (fit_probe_ranking, load_probe_artifact, predict_probe,
-                                 save_probe_artifact)
+                                 save_probe_artifact, fit_affine_map)
 
 
 def digest(path):
@@ -88,6 +90,7 @@ def physical_scores(targets, predicted, target_scale):
     if np.any(variance <= 0) or not np.isfinite(residual).all():
         raise ValueError("Physical scores require varying targets and finite predictions")
     return {"r2_per_target": (1 - residual.sum(axis=0) / variance).tolist(),
+            "amse": float(residual.mean(axis=0).sum()),
             "mse_per_target": residual.mean(axis=0).tolist(),
             "train_standardized_mse_per_target": (residual / np.square(target_scale)).mean(axis=0).tolist()}
 
@@ -109,11 +112,9 @@ def fit_active_readout(model, train_rows, val_rows, initial_probe, initial_stati
     target_scale = y.std(axis=0)
     if np.any(target_scale <= 0):
         raise ValueError("Readout training targets must have nonzero variance")
-    design = np.column_stack((x, np.ones(len(x))))
-    coefficients, _, rank, singular = np.linalg.lstsq(design, y, rcond=None)
-    condition = float(singular[0] / singular[-1]) if singular[-1] > 0 else None
-    if condition is not None and not np.isfinite(condition):
-        condition = None
+    fitted = fit_affine_map(x, y)
+    coefficients = np.asarray(fitted["coefficients"])
+    intercept = np.asarray(fitted["intercept"])
     statistics = active_state_statistics(x)
     variance_floor = 1e-12
     statistics["variance_over_initial_per_coordinate"] = (
@@ -123,18 +124,16 @@ def fit_active_readout(model, train_rows, val_rows, initial_probe, initial_stati
         / np.maximum(initial_statistics["covariance_eigenvalues"], variance_floor)).tolist()
     statistics["variance_ratio_denominator_floor"] = variance_floor
     artifact = {"method_version": "train_affine_active_readout_v1", "selected_indices": initial_probe["selected_indices"],
-                "coefficients": coefficients[:-1].tolist(), "intercept": coefficients[-1].tolist(),
+                **fitted,
                 "target_scale": target_scale.tolist(), "train_samples": len(x), "val_samples": len(vx),
                 "train_trajectory_ids": sorted(set(train_rows["ids"][:, 0].tolist())),
                 "val_trajectory_ids": sorted(set(val_rows["ids"][:, 0].tolist())),
-                "selection_and_normalization_fixed": True, "design_rank": int(rank),
-                "design_columns": design.shape[1], "design_singular_values": singular.tolist(),
-                "design_condition_number": condition, "design_rank_deficient": bool(rank < design.shape[1]),
-                "coefficient_norm_per_target": np.linalg.norm(coefficients[:-1], axis=0).tolist(),
-                "target_standardized_coefficient_norm_per_target": np.linalg.norm(coefficients[:-1] / target_scale, axis=0).tolist(),
+                "selection_and_normalization_fixed": True,
+                "coefficient_norm_per_target": np.linalg.norm(coefficients, axis=0).tolist(),
+                "target_standardized_coefficient_norm_per_target": np.linalg.norm(coefficients / target_scale, axis=0).tolist(),
                 "initial_train_state_statistics": initial_statistics, "current_train_state_statistics": statistics,
-                "train_encoded": physical_scores(y, design @ coefficients, target_scale),
-                "validation_encoded": physical_scores(vy, vx @ coefficients[:-1] + coefficients[-1], target_scale),
+                "train_encoded": physical_scores(y, x @ coefficients + intercept, target_scale),
+                "validation_encoded": physical_scores(vy, vx @ coefficients + intercept, target_scale),
                 "initial_probe": {"validation_encoded": physical_scores(
                     vy, predict_probe(val_rows["latent"], initial_probe, selected=True), target_scale)}}
     return artifact
@@ -192,21 +191,21 @@ def diagnose_phase1_run(run_dir, *, device="cpu", workers=0, batch_size=8,
             raise ValueError("Cached probe row shapes or trajectory IDs do not match the trained split")
     methods = ["max_positive" if name == "univariate" else name for name in ranking_methods]
     report = {"selection_source": binding, "checkpoint_step": metadata["extra_metadata"]["step"],
-              "cache_file": str(cache_file), "cache_reused": reused, "selected_dim": 2,
+              "cache_file": str(cache_file), "cache_reused": reused, "selected_dim": protocol.get("selected_dim", 2),
               "target_fields": protocol["target_fields"], "rankings": {},
               "probe_code_sha256": digest(Path(__file__).resolve().parents[1] / "lytime_paper" / "probing.py")}
     for method in dict.fromkeys(methods):
         if method not in {"max_positive", "greedy_forward"}:
             raise ValueError("Unknown ranking method")
         train, val = rows["train"], rows["val"]
-        probe = fit_probe_ranking(train["latent"], train["targets"], val["latent"], val["targets"], selected_dim=2,
+        probe = fit_probe_ranking(train["latent"], train["targets"], val["latent"], val["targets"], selected_dim=protocol.get("selected_dim", 2),
                                  train_ids=train["ids"], val_ids=val["ids"], ranking_method=method)
         probe["selection_source"] = binding
         save_probe_artifact(output / f"probe_{method}.json", probe)
         report["rankings"][method] = {
             "selected_indices": probe["selected_indices"], "ranking_method": probe["ranking_method"],
             "full_validation_r2_per_target": probe["full_probe_validation_r2"],
-            "selected_two_validation_r2_per_target": probe["selected_probe_validation_r2"],
+            "selected_validation_r2_per_target": probe["selected_probe_validation_r2"],
             "full_minus_selected_r2_per_target": (np.asarray(probe["full_probe_validation_r2"])
                                                    - np.asarray(probe["selected_probe_validation_r2"])).tolist(),
             "minimum_selected_validation_r2": min(probe["selected_probe_validation_r2"])}
@@ -351,9 +350,13 @@ def run_candidate(configuration):
                     device="cuda", model_config=None, phase1_checkpoint=None, probe_artifact=None,
                     target_file="states.npy", target_fields=[0, 1], common_horizon=16,
                     long_horizon=58, anchors=[0, 20, 40], denominator_floor=1e-8,
-                    probe_diagnostics=False, probe_rank_diagnostics=False, phase2_encoder="frozen")
+                    probe_diagnostics=False, probe_rank_diagnostics=False, phase2_encoder="frozen",
+                    selected_dim=2, augmentation=None, foreground_mask_dir=None, gradient_accumulation=1)
     for key, value in defaults.items():
         cfg.setdefault(key, value)
+    if (isinstance(cfg['gradient_accumulation'], bool)
+            or not isinstance(cfg['gradient_accumulation'], int) or cfg['gradient_accumulation'] < 1):
+        raise ValueError('gradient_accumulation must be a positive integer')
     if cfg["phase"] not in (1, 2) or min(cfg["steps"], cfg["eval_every"], cfg["batch_size"], cfg["context"], cfg["horizon"]) < 1:
         raise ValueError("Phase must be 1/2 and update/batch/context/horizon counts positive")
     if cfg["lr"] <= 0 or min(cfg["lambda_pred"], cfg["lambda_lyap"]) < 0:
@@ -366,6 +369,8 @@ def run_candidate(configuration):
         raise ValueError("Phase-two encoder mode must be frozen or finetune")
     if cfg["phase"] != 2 and cfg["phase2_encoder"] != "frozen":
         raise ValueError("Encoder finetuning is a phase-two ablation")
+    if isinstance(cfg["selected_dim"], bool) or not isinstance(cfg["selected_dim"], int) or cfg["selected_dim"] < 1:
+        raise ValueError("selected_dim must be a positive integer")
     output = Path(cfg["run_dir"]).expanduser().resolve()
     if output.exists() and any(output.iterdir()):
         raise FileExistsError(f"Refusing to overwrite nonempty run directory: {output}")
@@ -396,7 +401,9 @@ def run_candidate(configuration):
                  "common_horizon", "long_horizon", "anchors", "denominator_floor", "target_fields", "target_file")}
     protocol.update(data_root=str(data_root), split_file=str(split_file), split_sha256=digest(split_file),
                     training_stride=1, optimizer="AdamW", weight_decay=0.0, scheduler="constant",
-                    gradient_clip=1.0, selected_dim=2, planned_updates=cfg["steps"])
+                    gradient_clip=1.0, selected_dim=cfg["selected_dim"], planned_updates=cfg["steps"])
+    protocol.update(gradient_accumulation=cfg['gradient_accumulation'],
+                    effective_batch_size=cfg['batch_size'] * cfg['gradient_accumulation'])
     if cfg["phase"] == 2:
         protocol["phase2_encoder"] = cfg["phase2_encoder"]
         protocol["selected_indices_and_normalization_fixed"] = True
@@ -434,7 +441,8 @@ def run_candidate(configuration):
                     clip_length=None if full else cfg["context"] + cfg["horizon"],
                     stride=None if full else 1, image_size=model.image_size, split_file=split_file,
                     target_file=cfg["target_file"] if labels else None,
-                    target_fields=cfg["target_fields"] if labels else None)
+                    target_fields=cfg["target_fields"] if labels else None,
+                    foreground_mask_dir=cfg["foreground_mask_dir"])
 
     train_data = dataset("train")
     val_data = dataset("val", full=True, labels=cfg["phase"] == 2)
@@ -453,7 +461,7 @@ def run_candidate(configuration):
                                      context=cfg["context"], device=device, workers=cfg["num_workers"], batch_size=cfg["batch_size"])
         initial_train_rows = train_rows
         return fit_probe_ranking(train_rows["latent"], train_rows["targets"], val_rows["latent"], val_rows["targets"],
-                                 selected_dim=2, train_ids=train_rows["ids"], val_ids=val_rows["ids"],
+                                 selected_dim=cfg["selected_dim"], train_ids=train_rows["ids"], val_ids=val_rows["ids"],
                                  ranking_method=cfg["ranking_method"])
 
     if cfg["phase"] == 2:
@@ -464,7 +472,7 @@ def run_candidate(configuration):
             expected = ("train_forward_ols_mean_validation_r2_index_ties_v1" if cfg["ranking_method"] == "greedy_forward"
                         else "train_univariate_ols_max_positive_validation_r2_index_ties_v1")
             if (probe.get("selection_source") != binding or probe["ranking_method"] != expected
-                    or probe["selected_dim"] != 2 or probe["latent_dim"] != model.latent_dim
+                    or probe["selected_dim"] != cfg["selected_dim"] or probe["latent_dim"] != model.latent_dim
                     or not probe["split_provenance_checked"]
                     or set(probe["train_trajectory_ids"]) != set(train_data.trajectory_ids)
                     or set(probe["val_trajectory_ids"]) != set(val_data.trajectory_ids)):
@@ -479,7 +487,9 @@ def run_candidate(configuration):
                 context=cfg["context"], device=device, workers=cfg["num_workers"], batch_size=cfg["batch_size"])
         initial_statistics = active_state_statistics(active_probe_rows(model, initial_train_rows))
         del initial_train_rows
-    augmentation = ClipAugmentations().to(device)
+    augmentation = ClipAugmentations(**(cfg["augmentation"] or {})).to(device)
+    if augmentation.config["background_probability"] and train_data.foreground_mask_root is None:
+        raise ValueError("Background replacement requires explicit foreground masks")
     protocol["augmentation"] = augmentation.config
     output.mkdir(parents=True, exist_ok=True)
     if probe is not None:
@@ -513,6 +523,17 @@ def run_candidate(configuration):
         record = {"step": step, "elapsed_seconds": time.monotonic() - started,
                   "train": {key: value / recent_count for key, value in recent.items()} if recent_count else None,
                   "validation": metrics}
+        if model.lyapunov_matrix == "learned":
+            with torch.no_grad():
+                indices = model.selected_indices
+                matrix = model.lyapunov_weight[indices][:, indices].float()
+                singular = torch.linalg.svdvals(matrix)
+                record["lyapunov_matrix"] = {
+                    "frobenius_norm": float(matrix.norm()),
+                    "min_singular_value": float(singular.min()),
+                    "max_singular_value": float(singular.max()),
+                    "identity_relative_norm": float(matrix.norm() / len(indices) ** .5),
+                }
         if probe is not None:
             record["initial_probe"] = {
                 "coordinate_selection_validation_r2_per_target": probe["selected_probe_validation_r2"],
@@ -539,26 +560,33 @@ def run_candidate(configuration):
     evaluate(0)
     iterator = iter(training_loader)
     for step in range(1, int(cfg["steps"]) + 1):
-        try:
-            batch = next(iterator)
-        except StopIteration:
-            iterator = iter(training_loader)
-            batch = next(iterator)
+        batches=[]
+        for _ in range(cfg['gradient_accumulation']):
+            try:
+                batch = next(iterator)
+            except StopIteration:
+                iterator = iter(training_loader)
+                batch = next(iterator)
+            batches.append(batch)
+        samples=sum(len(batch['frames']) for batch in batches)
         model.train()
-        frames = augmentation(batch["frames"].to(device))
-        training_clip_presentations += len(frames)
-        training_frame_presentations += frames.shape[0] * frames.shape[1]
-        losses = model.compute_losses(frames, prediction_horizon=cfg["horizon"], context_frames=cfg["context"],
-                                      lambda_pred=cfg["lambda_pred"], lambda_lyap=cfg["lambda_lyap"])
-        if not bool(torch.isfinite(losses["loss"])):
-            raise FloatingPointError("Non-finite optimization loss")
         optimizer.zero_grad(set_to_none=True)
-        losses["loss"].backward()
+        for batch in batches:
+            mask = batch.get("foreground_mask")
+            frames = augmentation(batch["frames"].to(device),
+                                  foreground_mask=None if mask is None else mask.to(device))
+            training_clip_presentations += len(frames)
+            training_frame_presentations += frames.shape[0] * frames.shape[1]
+            losses = model.compute_losses(frames, prediction_horizon=cfg["horizon"], context_frames=cfg["context"],
+                                          lambda_pred=cfg["lambda_pred"], lambda_lyap=cfg["lambda_lyap"])
+            if not bool(torch.isfinite(losses["loss"])):
+                raise FloatingPointError("Non-finite optimization loss")
+            (losses["loss"] * (len(frames) / samples)).backward()
+            for key in recent:
+                recent[key] += float(losses[key].detach()) * len(frames)
+            recent_count += len(frames)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         optimizer.step()
-        for key in recent:
-            recent[key] += float(losses[key].detach())
-        recent_count += 1
         if step % cfg["eval_every"] == 0 or step == cfg["steps"]:
             final_metrics = evaluate(step)
     save_checkpoint(output / "final.pt", model, extra_metadata=dict(extra, step=cfg["steps"], validation=final_metrics))
@@ -606,6 +634,17 @@ def run_candidate(configuration):
             "coefficient_norm_per_target": readout["coefficient_norm_per_target"],
             "target_standardized_coefficient_norm_per_target": readout["target_standardized_coefficient_norm_per_target"],
             "design_condition_number": readout["design_condition_number"], "design_rank_deficient": readout["design_rank_deficient"]}
+        active_validation = active_probe_rows(model, current_rows["val"])
+        try:
+            id_result = two_nn(active_validation, return_metadata=True)
+        except ValueError as error:
+            id_result = {"estimate": None, "reason": str(error)}
+        report["paper_validation_metrics"] = {
+            "split": "val", "checkpoint": "best.pt",
+            "amse": readout["validation_encoded"]["amse"],
+            "mi": gaussian_kde_mutual_information(active_validation, current_rows["val"]["targets"], seed=seed),
+            "two_nn": id_result,
+        }
     if cfg["phase"] == 1 and (cfg["probe_diagnostics"] or cfg["probe_rank_diagnostics"]):
         methods = ("max_positive", "greedy_forward") if cfg["probe_rank_diagnostics"] else (cfg["ranking_method"],)
         diagnostics = diagnose_phase1_run(output, device=device, workers=cfg["num_workers"],
@@ -634,6 +673,7 @@ def main(argv=None):
     parser.add_argument("--lr", type=float, default=0.001)
     parser.add_argument("--lambda-pred", type=float, default=1.0)
     parser.add_argument("--lambda-lyap", type=float, default=0.0)
+    parser.add_argument("--selected-dim", type=int, default=2)
     parser.add_argument("--ranking-method", choices=("max_positive", "univariate", "greedy_forward"), default="max_positive")
     parser.add_argument("--phase1-checkpoint")
     parser.add_argument("--phase2-encoder", choices=("frozen", "finetune"), default="frozen")

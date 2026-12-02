@@ -26,6 +26,34 @@ def example():
 
 
 class ProbeTests(unittest.TestCase):
+    def test_large_state_offset_does_not_destroy_affine_rank(self):
+        rng = np.random.default_rng(4)
+        offset = np.array([-2e8, 3e7])
+        x = offset + rng.normal(size=(4096, 2))
+        vx = offset + rng.normal(size=(32, 2))
+        weights = np.array([[2., -3.], [4., 1.]])
+        target_center = np.array([7., -6.])
+        y = (x - offset) @ weights + target_center
+        vy = (vx - offset) @ weights + target_center
+        raw_design = np.column_stack((x, np.ones(len(x))))
+        raw_fitted, _, raw_rank, _ = np.linalg.lstsq(raw_design, y, rcond=None)
+        self.assertLess(raw_rank, raw_design.shape[1])
+        self.assertGreater(np.mean((raw_design @ raw_fitted - y) ** 2), 1.)
+        arguments = dict(train_ids=[[0, t] for t in range(len(x))],
+                         val_ids=[[1, t] for t in range(len(vx))], selected_indices=[0, 1])
+        readout = fit_active_readout(x, y, vx, vy, **arguments)
+        self.assertEqual(readout["design_rank"], 3)
+        self.assertFalse(readout["design_rank_deficient"])
+        self.assertEqual(readout["fit_solver"], "train_centered_affine_ols_v1")
+        self.assertEqual(readout["design_coordinates"], "train_centered_active_states_with_intercept")
+        np.testing.assert_allclose(readout["coefficients"], weights, atol=1e-12)
+        np.testing.assert_allclose(readout["intercept"], target_center - offset @ weights, atol=1e-6)
+        np.testing.assert_allclose(predict_active_readout(vx, readout), vy, atol=3e-7)
+        # Neither validation states nor labels may influence the fit or centers.
+        changed = fit_active_readout(x, y, vx + 1e6, vy * 3 + 12, **arguments)
+        for key in ("coefficients", "intercept", "fit_state_center", "fit_target_center"):
+            self.assertEqual(readout[key], changed[key])
+
     def test_current_readout_uses_train_only_intercept_and_exposes_state_contraction(self):
         x = np.array([[2, 3], [3, 3], [2, 4], [4, 5], [6, 3]], dtype=float)
         vx = np.array([[1, 6], [2, 2], [4, 1]], dtype=float)

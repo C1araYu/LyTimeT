@@ -232,6 +232,37 @@ class ModelTests(unittest.TestCase):
         self.assertAlmostEqual(result["lyap_loss"].item(), 3.0)
         self.assertAlmostEqual(result["loss"].item(), 0.75)
 
+    def test_learned_lyapunov_matrix_value_gradient_and_checkpoint(self):
+        model = ClockModel(lyapunov_matrix="learned")
+        with torch.no_grad():
+            model.lyapunov_weight.copy_(torch.diag(torch.tensor([2., 3.])))
+        frames = torch.arange(4.0).reshape(1, 4, 1, 1, 1).expand(1, 4, 1, 2, 2)
+        result = model.compute_losses(frames, 2, lambda_lyap=0.25)
+        self.assertAlmostEqual(result["lyap_loss"].item(), 12.0)
+        result["loss"].backward()
+        self.assertGreater(model.lyapunov_weight.grad.abs().sum().item(), 0)
+        restored = LyTimeT(**model.config)
+        # ClockModel has a test-only transition parameter.
+        restored.load_state_dict({k: v for k, v in model.state_dict().items() if k != "increment"})
+        restored.configure_selection([1], [0, 0], [1, 1])
+        torch.testing.assert_close(restored.lyapunov_energy(torch.tensor([[2.]])), torch.tensor([36.]))
+        legacy = tiny_model()
+        self.assertNotIn("lyapunov_weight", legacy.state_dict())
+        LyTimeT(**legacy.config).load_state_dict(legacy.state_dict(), strict=True)
+
+    def test_activation_checkpointing_preserves_outputs_and_gradients(self):
+        plain = tiny_model()
+        checked = tiny_model(activation_checkpointing=True)
+        checked.load_state_dict(plain.state_dict())
+        frames = torch.rand(1, 4, 3, 8, 8)
+        a = plain.compute_losses(frames, 2)["loss"]
+        b = checked.compute_losses(frames, 2)["loss"]
+        torch.testing.assert_close(a, b)
+        a.backward()
+        b.backward()
+        for left, right in zip(plain.parameters(), checked.parameters()):
+            torch.testing.assert_close(left.grad, right.grad)
+
     def test_fixed_context_export_and_forecast_use_the_same_states(self):
         model = tiny_model().eval()
         frames = torch.rand(2, 6, 3, 8, 8)

@@ -17,6 +17,7 @@ import yaml
 from .augmentations import ClipAugmentations
 from .data import FrameClipDataset
 from .intrinsic_dimension import two_nn
+from .metrics import gaussian_kde_mutual_information
 from .model import LyTimeT
 from .probing import (evaluate_probe, fit_probe_ranking, load_probe_artifact,
                       save_probe_artifact, validate_probe_artifact,
@@ -28,7 +29,8 @@ from .probing import (evaluate_probe, fit_probe_ranking, load_probe_artifact,
 REPOSITORY = Path(__file__).resolve().parents[1]
 MODEL_KEYS = ("image_size", "patch_size", "latent_dim", "depth", "heads", "max_frames",
               "dropout", "in_channels", "embed_dim", "mlp_ratio", "transition_hidden_dim",
-              "transition_depth", "decoder_channels", "forecast_skip_policy")
+              "transition_depth", "decoder_channels", "forecast_skip_policy", "lyapunov_matrix",
+              "activation_checkpointing")
 
 
 def _path(value):
@@ -58,6 +60,10 @@ def _settings(cfg):
     horizon = int(cfg.get("prediction_horizon", 8))
     if context < 1 or horizon < 1:
         raise ValueError("context_frames and prediction_horizon must be positive")
+    for key, default in (("train_batch", 8), ("accumulate_grad_batches", 1), ("window_batch_size", 32)):
+        value = cfg.get(key, default)
+        if isinstance(value, bool) or int(value) != value or value < 1:
+            raise ValueError(f"{key} must be a positive integer")
     if cfg.get("phase2_encoder", "frozen") not in {"frozen", "finetune"}:
         raise ValueError("phase2_encoder must be frozen or finetune")
     _ranking_method(cfg)
@@ -124,6 +130,8 @@ def _identity(cfg, dataset):
         "lambda_pred": float(cfg.get("lambda_pred", 1.0)),
         "lambda_lyap": _lyapunov_weight(cfg),
         "train_batch": int(cfg.get("train_batch", 8)),
+        "accumulate_grad_batches": int(cfg.get("accumulate_grad_batches", 1)),
+        "window_batch_size": int(cfg.get("window_batch_size", 32)),
         "gradient_clip": float(cfg.get("gradient_clip", 1.0)),
         "clip_stride": cfg.get("clip_stride", 1), "augmentation": cfg.get("augmentation", {}),
         "validation_sampling": "full_trajectories_sample_weighted",
@@ -140,7 +148,8 @@ def _checkpoint_guard(metadata, cfg, dataset, *, resume=False):
         raise ValueError("Checkpoint is missing the run identity required for this runner")
     current = _identity(cfg, dataset)
     keys = list(current) if resume else ["dataset", "seed", "context_frames", "data_root", "split_file_sha256"]
-    mismatches = [key for key in keys if saved.get(key) != current[key]]
+    legacy_defaults = {"accumulate_grad_batches": 1, "window_batch_size": 32}
+    mismatches = [key for key in keys if saved.get(key, legacy_defaults.get(key)) != current[key]]
     if mismatches:
         raise ValueError(f"Checkpoint/configuration mismatch: {', '.join(mismatches)}")
     _, _, _, requested = _settings(cfg)
@@ -188,6 +197,22 @@ def _epoch(model, loader, cfg, device, optimizer=None, augmentation=None):
     _, context, horizon, _ = _settings(cfg)
     totals = {key: 0.0 for key in ("loss", "rec_loss", "pred_loss", "lyap_loss")}
     counts = {key: 0 for key in ("rec_loss", "pred_loss", "lyap_loss")}
+    accumulation = int(cfg.get("accumulate_grad_batches", 1))
+    pending_batches, pending_samples = 0, 0
+    if training:
+        optimizer.zero_grad(set_to_none=True)
+
+    def step_accumulated_gradients():
+        # Training clips have fixed length, so weighting by clip count matches
+        # the loss on their concatenation, including a smaller final batch.
+        for parameter in model.parameters():
+            if parameter.grad is not None:
+                parameter.grad.div_(pending_samples)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg.get("gradient_clip", 1.0)),
+                                       error_if_nonfinite=True)
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+
     with torch.set_grad_enabled(training):
         for batch in loader:
             frames = batch["frames"].to(device)
@@ -199,19 +224,25 @@ def _epoch(model, loader, cfg, device, optimizer=None, augmentation=None):
             result = model.compute_losses(frames, prediction_horizon=horizon,
                                           lambda_pred=float(cfg.get("lambda_pred", 1.0)),
                                           lambda_lyap=_lyapunov_weight(cfg),
-                                          context_frames=context)
+                                          context_frames=context,
+                                          window_batch_size=int(cfg.get("window_batch_size", 32)))
             if not bool(torch.isfinite(result["loss"])):
                 raise FloatingPointError("Non-finite training/evaluation loss")
             if training:
-                optimizer.zero_grad(set_to_none=True)
-                result["loss"].backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg.get("gradient_clip", 1.0)), error_if_nonfinite=True)
-                optimizer.step()
+                samples = frames.shape[0]
+                (result["loss"] * samples).backward()
+                pending_batches += 1
+                pending_samples += samples
+                if pending_batches == accumulation:
+                    step_accumulated_gradients()
+                    pending_batches, pending_samples = 0, 0
             reconstructed = result["target"].shape[0] * result["target"].shape[1]
             forecasted = int(np.prod(result["prediction_states"].shape[:3]))
             for key, count in (("rec_loss", reconstructed), ("pred_loss", forecasted), ("lyap_loss", forecasted)):
                 totals[key] += float(result[key].detach()) * count
                 counts[key] += count
+        if training and pending_batches:
+            step_accumulated_gradients()
     if not counts["rec_loss"]:
         raise ValueError("No clips available")
     result = {key: totals[key] / counts[key] for key in counts}
@@ -249,7 +280,9 @@ def collect_latents(model, cfg, split, device, *, labels=False):
 
 
 def _export(model, cfg, output_dir, device, probe=None, readout=None):
-    metadata = {"context_frames": _settings(cfg)[1], "frame_offset": _settings(cfg)[1] - 1,
+    metadata = {"dataset": cfg["dataset"], "seed": int(cfg["seed"]),
+                "model_config": model.config, "method": model.get_method(),
+                "context_frames": _settings(cfg)[1], "frame_offset": _settings(cfg)[1] - 1,
                 "selected_coordinate_order": model.selected_mask.nonzero().flatten().cpu().tolist(),
                 "splits": {}}
     for split in ("train", "val", "test"):
@@ -270,6 +303,9 @@ def _export(model, cfg, output_dir, device, probe=None, readout=None):
                 except ValueError as error:
                     info[f"{key}_two_nn"] = {"estimate": None, "reason": str(error)}
         if with_targets:
+            info["state_target_mi"] = gaussian_kde_mutual_information(
+                values["state"], values["targets"],
+                max_samples=int(cfg.get("mi_max_samples", 2048)), seed=int(cfg["seed"]))
             scores = {"probe_full": evaluate_probe(values["latent"], values["targets"], probe, selected=False),
                       "probe_selected": evaluate_probe(values["latent"], values["targets"], probe, selected=True)}
             if readout is None:
@@ -570,7 +606,9 @@ def _train(cfg, args, output_dir, device):
         readout = calibrate_readout(best, cfg, output_dir, device, best_path, probe, initial_statistics)
         _write_json(output_dir / "validation_forecasts.json", forecast_report(
             best, cfg, "val", device, readout=readout, initial_probe=probe))
-    if cfg.get("export_after_train", True):
+    # Held-out evaluation is explicit (--mode test). Retain the opt-in flag
+    # for older workflows that deliberately export all splits after training.
+    if cfg.get("export_after_train", False):
         _export(best, cfg, output_dir, device, probe=probe, readout=readout)
 
 

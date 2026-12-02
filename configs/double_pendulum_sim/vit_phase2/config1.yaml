@@ -1,0 +1,58 @@
+lr: 3.0e-05
+seed: 1
+if_cuda: true
+gamma: 0.5
+train_batch: 2
+val_batch: 1
+test_batch: 1
+num_workers: 2
+dataset: double_pendulum_sim
+lr_schedule: []
+epochs: 1000
+prediction_horizon: 8
+lambda_pred: 1.0
+image_size:
+- 128
+- 128
+latent_dim: 64
+depth: 6
+heads: 16
+patch_size: 16
+max_frames: 16
+clip_stride: 1
+embed_dim: 1024
+dropout: 0.0
+decoder_channels: 64
+mlp_ratio: 4
+transition_hidden_dim: 128
+transition_depth: 2
+lyapunov_matrix: learned
+activation_checkpointing: true
+accumulate_grad_batches: 4
+weight_decay: 0.0
+selected_dim: 4
+ranking_method: greedy_forward
+lambda_lyap: 0.1
+model_name: vit-tide-2
+log_dir: logs/full_model
+data_filepath: ../data
+context_frames: 16
+window_batch_size: 2
+gradient_clip: 1.0
+target_file: states.npy
+target_fields:
+- 0
+- 1
+- 2
+- 3
+augmentation:
+  brightness: 0.2
+  texture: 0.05
+  occlusion_probability: 0.25
+  occlusion_fraction: 0.15
+  background_probability: 0.0
+forecast_skip_policy: fixed_last_observed
+export_after_train: false
+phase2_encoder: finetune
+phase1_checkpoint: logs/full_model/double_pendulum_sim_vit-tide_1/checkpoints/best.pt
+probe_artifact: logs/full_model/double_pendulum_sim_vit-tide_1/probe.json

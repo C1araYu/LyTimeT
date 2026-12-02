@@ -219,7 +219,8 @@ class FrameClipDatasetTests(unittest.TestCase):
                 _, metadata = load_checkpoint(second / "checkpoints" / "last.pt", return_metadata=True)
                 self.assertEqual(metadata["training_state"]["completed_epoch"], 1)
                 from lytime_paper import runner
-                joint_cfg = dict(phase_two, epochs=1, phase2_encoder="finetune", export_after_train=False)
+                joint_cfg = dict(phase_two, epochs=1, phase2_encoder="finetune")
+                joint_cfg.pop("export_after_train")
                 joint_path = self.root / "runs" / "joint"
                 config.write_text(yaml.safe_dump(joint_cfg))
                 make_dataset = runner.make_dataset

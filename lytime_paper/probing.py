@@ -464,6 +464,34 @@ def evaluate_active_readout(states, targets, artifact):
             "amse": float(mse.sum()), "samples": len(truth)}
 
 
+def fit_affine_map(train_states, train_targets):
+    """Fit affine OLS with training-only centering for numerical conditioning.
+
+    Centering is internal to the solve; the returned coefficients and intercept
+    apply directly to the original state coordinates. It does not alter the
+    model's normalization, selected coordinates, or the least-squares objective.
+    """
+    x = _matrix(train_states, "train_states")
+    y = _matrix(train_targets, "train_targets")
+    if len(x) != len(y):
+        raise ValueError("Affine readout states and targets must have aligned rows")
+    center, target_center = x.mean(axis=0), y.mean(axis=0)
+    design = np.column_stack((x - center, np.ones(len(x))))
+    fitted, _, rank, singular = np.linalg.lstsq(design, y - target_center, rcond=None)
+    coefficients = fitted[:-1]
+    intercept = target_center + fitted[-1] - center @ coefficients
+    condition = float(singular[0] / singular[-1]) if singular[-1] > 0 else None
+    if condition is not None and not np.isfinite(condition):
+        condition = None
+    return {"coefficients": coefficients.tolist(), "intercept": intercept.tolist(),
+            "fit_solver": "train_centered_affine_ols_v1", "fit_state_center": center.tolist(),
+            "fit_target_center": target_center.tolist(),
+            "design_coordinates": "train_centered_active_states_with_intercept",
+            "design_rank": int(rank), "design_columns": design.shape[1],
+            "design_singular_values": singular.tolist(), "design_condition_number": condition,
+            "design_rank_deficient": bool(rank < design.shape[1])}
+
+
 def fit_active_readout(train_states, train_targets, val_states, val_targets, *,
                        train_ids, val_ids, selected_indices, source=None,
                        initial_train_states=None, initial_train_statistics=None):
@@ -486,11 +514,8 @@ def fit_active_readout(train_states, train_targets, val_states, val_targets, *,
     target_scale = y.std(axis=0)
     if np.any(target_scale <= 0):
         raise ValueError("Readout training targets must vary")
-    design = np.column_stack((x, np.ones(len(x))))
-    coefficients, _, rank, singular = np.linalg.lstsq(design, y, rcond=None)
-    condition = float(singular[0] / singular[-1]) if singular[-1] > 0 else None
-    if condition is not None and not np.isfinite(condition):
-        condition = None
+    fitted = fit_affine_map(x, y)
+    coefficients = np.asarray(fitted["coefficients"])
     statistics = active_state_statistics(x)
     if initial_train_states is not None:
         if initial_train_statistics is not None:
@@ -509,16 +534,14 @@ def fit_active_readout(train_states, train_targets, val_states, val_targets, *,
     artifact = {"schema_version": 1, "method_version": ACTIVE_READOUT_METHOD,
         "state_dim": x.shape[1], "target_dim": y.shape[1], "selected_indices": list(selected_indices),
         "state_normalization": "already_active_no_refit", "selection_fixed": True,
-        "coefficients": coefficients[:-1].tolist(), "intercept": coefficients[-1].tolist(),
+        **fitted,
         "target_scale": target_scale.tolist(), "train_samples": len(x), "val_samples": len(vx),
         "train_trajectory_ids": train_trajectories, "val_trajectory_ids": val_trajectories,
         "train_ids_sha256": hashlib.sha256(json.dumps(np.asarray(train_ids).tolist()).encode()).hexdigest(),
         "val_ids_sha256": hashlib.sha256(json.dumps(np.asarray(val_ids).tolist()).encode()).hexdigest(),
-        "source": source or {}, "design_rank": int(rank), "design_columns": design.shape[1],
-        "design_singular_values": singular.tolist(), "design_condition_number": condition,
-        "design_rank_deficient": bool(rank < design.shape[1]),
-        "coefficient_norm_per_target": np.linalg.norm(coefficients[:-1], axis=0).tolist(),
-        "target_standardized_coefficient_norm_per_target": np.linalg.norm(coefficients[:-1] / target_scale, axis=0).tolist(),
+        "source": source or {},
+        "coefficient_norm_per_target": np.linalg.norm(coefficients, axis=0).tolist(),
+        "target_standardized_coefficient_norm_per_target": np.linalg.norm(coefficients / target_scale, axis=0).tolist(),
         "initial_train_state_statistics": initial_train_statistics, "current_train_state_statistics": statistics}
     artifact["train_encoded"] = evaluate_active_readout(x, y, artifact)
     artifact["validation_encoded"] = evaluate_active_readout(vx, vy, artifact)
